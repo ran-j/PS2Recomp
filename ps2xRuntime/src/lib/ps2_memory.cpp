@@ -201,6 +201,15 @@ namespace
         uint32_t upper = 0;
     };
 
+    // The inverse of ps2DmacAddressToEe, for the TADR/ASR registers a chain
+    // leaves behind: a scratchpad address reads back with bit 31 set.
+    inline uint32_t dmaRegisterAddress(uint32_t address)
+    {
+        return (address >= PS2_SCRATCHPAD_BASE && address < PS2_SCRATCHPAD_BASE + PS2_SCRATCHPAD_SIZE)
+                   ? 0x80000000u | (address - PS2_SCRATCHPAD_BASE)
+                   : address;
+    }
+
     inline DmaTagView decodeDmaTag(uint64_t tag)
     {
         DmaTagView out{};
@@ -1365,7 +1374,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     uint32_t asr1 = ps2DmacAddressToEe(m_ioRegisters[channelBase + 0x50]);
                     uint32_t asp = (chcr >> 4) & 0x3u;
                     const bool tieEnabled = (chcr & (1u << 7)) != 0u;
-                    const int kMaxChainTags = 4096;
+                    // Only bounds runaway (circular) chains: a frame's display
+                    // list can hold several thousand tags.
+                    const int kMaxChainTags = 1 << 20;
                     std::vector<uint8_t> chainBuf;
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
@@ -1558,9 +1569,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
                     if (stalled)
                         m_stalledDrainChannel = channelBase;
-                    m_ioRegisters[channelBase + 0x30] = tagAddr;
-                    m_ioRegisters[channelBase + 0x40] = asr0;
-                    m_ioRegisters[channelBase + 0x50] = asr1;
+                    m_ioRegisters[channelBase + 0x30] = dmaRegisterAddress(tagAddr);
+                    m_ioRegisters[channelBase + 0x40] = dmaRegisterAddress(asr0);
+                    m_ioRegisters[channelBase + 0x50] = dmaRegisterAddress(asr1);
                     chcr = (chcr & ~(0x3u << 4)) | ((asp & 0x3u) << 4);
                     chcr = (chcr & 0x0000FFFFu) | (lastTagUpper << 16);
                     m_ioRegisters[channelBase + 0x00] = chcr;
