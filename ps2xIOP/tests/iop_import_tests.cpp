@@ -380,6 +380,33 @@ namespace
         return expect(running != nullptr && running->id == stopper, "after a yield the waiting thread should run");
     }
 
+    bool testDelayThreadWakesAfterTheKernelLatency()
+    {
+        // The real kernel resumes a delayed thread 1,466 cycles after the requested delay (alarm set up,
+        // alarm interrupt, rescheduling), not at once.
+        IopMemory memory;
+        IopKernel kernel(memory);
+        kernel.reset();
+
+        const int sleeper = startTestThread(kernel, memory, 0x3000u, 0x10000u, 40u);
+        IopThread *running = kernel.beginNextReady(0u);
+        if (!expect(sleeper > 0 && running != nullptr && running->id == sleeper, "could not start the test thread"))
+            return false;
+        IopCpuState delay{};
+        delay.gpr[4] = 1000u; // DelayThread(1 ms) = 36,864 IOP cycles
+        if (!expect(kernel.dispatchThreadImport(33u, delay, 0u), "DelayThread was not handled"))
+            return false;
+        running->cpu.yielded = delay.yielded;
+        kernel.endTimeslice(*running, kThreadReturnSentinel);
+
+        if (!expect(kernel.beginNextReady(36'864u + 1'465u) == nullptr,
+                    "the thread must not resume before the kernel's wake-up latency has passed"))
+            return false;
+        running = kernel.beginNextReady(36'864u + 1'466u);
+        return expect(running != nullptr && running->id == sleeper,
+                      "the thread should resume once the delay and the kernel's latency have passed");
+    }
+
     bool testSliceEndInsideCpuSuspendIntrResumesSameThread()
     {
         IopMemory memory;
@@ -875,7 +902,8 @@ int main()
 {
     if (!testLoadcoreRebootLibraryMode() || !testCdvdSpecialControl() || !testCdvdReadClock() || !testCdvdSearchFile() ||
         !testTimrmanPeriodicCallback() || !testSio2MemoryCard() || !testSliceEndDoesNotHandTheCpuToAnEqualPriorityThread() ||
-        !testSliceEndInsideCpuSuspendIntrResumesSameThread() || !testSpu2AutoDmaCompletesAtPlaybackRate() ||
+        !testSliceEndInsideCpuSuspendIntrResumesSameThread() || !testDelayThreadWakesAfterTheKernelLatency() ||
+        !testSpu2AutoDmaCompletesAtPlaybackRate() ||
         !testDmacmanDrivesSio2Dma() || !testSio2DualShock2() || !testSifGetOtherData() || !testUnalignedLoadPair() ||
         !testRpcServerKeepsItsThreadPriority() || !testModuleStartArgumentsBuildArgv() ||
         !testPrintfAndSprintfExpandArguments() || !testLookCtypeTableClassifiesCharacters())
