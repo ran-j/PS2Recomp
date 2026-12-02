@@ -291,6 +291,33 @@ void register_code_generator_tests()
                  "MULT should not write rd when rd is zero");
     });
 
+    tc.Run("R5900 MOVZ/MOVN move the low 64 bits and keep rd's upper half", [](TestCase &t) {
+        CodeGenerator gen({}, {});
+
+        Instruction movz{};
+        movz.opcode = OPCODE_SPECIAL;
+        movz.function = SPECIAL_MOVZ;
+        movz.rs = 4;
+        movz.rt = 5;
+        movz.rd = 3;
+
+        std::string generated = gen.translateInstruction(movz);
+        printGeneratedCode("R5900 MOVZ", generated);
+        t.IsTrue(generated.find("if (GPR_U64(ctx, 5) == 0) SET_GPR_U64(ctx, 3, GPR_U64(ctx, 4));") != std::string::npos,
+                 "MOVZ should move the low 64 bits of rs into rd when rt is zero");
+        t.IsTrue(generated.find("SET_GPR_VEC") == std::string::npos,
+                 "MOVZ must not copy all 128 bits");
+
+        Instruction movn = movz;
+        movn.function = SPECIAL_MOVN;
+        generated = gen.translateInstruction(movn);
+        printGeneratedCode("R5900 MOVN", generated);
+        t.IsTrue(generated.find("if (GPR_U64(ctx, 5) != 0) SET_GPR_U64(ctx, 3, GPR_U64(ctx, 4));") != std::string::npos,
+                 "MOVN should move the low 64 bits of rs into rd when rt is non-zero");
+        t.IsTrue(generated.find("SET_GPR_VEC") == std::string::npos,
+                 "MOVN must not copy all 128 bits");
+    });
+
     tc.Run("R5900 MMI MULT1 writes rd when rd is non-zero", [](TestCase &t) {
         CodeGenerator gen({}, {});
 
