@@ -2,6 +2,16 @@
 
 #include <cstdint>
 
+// Inlining hints for hot paths. MSVC has no __attribute__: __forceinline is its always_inline, and it has
+// no equivalent of flatten, which is only a hint, so it expands to nothing there.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define PS2_FORCE_INLINE __forceinline
+#define PS2_FLATTEN
+#else
+#define PS2_FORCE_INLINE inline __attribute__((always_inline))
+#define PS2_FLATTEN __attribute__((flatten))
+#endif
+
 using usz = size_t;
 using uint = unsigned int;
 using sint = signed int;

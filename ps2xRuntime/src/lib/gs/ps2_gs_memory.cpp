@@ -258,7 +258,7 @@ namespace GSMem
     namespace
     {
         template <PixelStorageMode psm, const auto& table>
-        __attribute__((flatten)) u32 FetchTexel(TexturePageCache& cache, const u8* data, u32 bp, u32 bw, u32 x, u32 y)
+        PS2_FLATTEN u32 FetchTexel(TexturePageCache& cache, const u8* data, u32 bp, u32 bw, u32 x, u32 y)
         {
             return PixelStorageTraits<psm>::Read(table, data, bp, bw, x, y, &cache);
         }
@@ -279,7 +279,7 @@ namespace GSMem
         }
 
         template <PixelStorageMode psm, const auto& table>
-        __attribute__((flatten)) void FetchQuad(TexturePageCache& cache, const u8* data, u32 bp, u32 bw, u32 u0, u32 u1, u32 v0, u32 v1, u32* out)
+        PS2_FLATTEN void FetchQuad(TexturePageCache& cache, const u8* data, u32 bp, u32 bw, u32 u0, u32 u1, u32 v0, u32 v1, u32* out)
         {
             using Traits = PixelStorageTraits<psm>;
             constexpr Extent2D extent = Traits::PageExtent();
