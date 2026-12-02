@@ -3,6 +3,7 @@
 #include "ps2recomp/instructions.h"
 #include "ps2recomp/ps2_recompiler.h"
 #include "ps2recomp/types.h"
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <regex>
