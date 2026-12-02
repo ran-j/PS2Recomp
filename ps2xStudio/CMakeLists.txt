@@ -32,8 +32,9 @@ FetchContent_Declare(
 FetchContent_Declare(
     imgui_file_dialog
     GIT_REPOSITORY https://github.com/aiekick/ImGuiFileDialog.git
-    GIT_TAG        master
-    GIT_SHALLOW    TRUE
+    # Pinned: master changed in late November 2026 and no longer has the FileDialog API GUI.cpp uses
+    # (Display, IsOk, GetFilePathName, Close). This is master as of March 2026 (v0.6.8 and 8 later commits).
+    GIT_TAG        d0e97b2adc3d3452d72c750c7305dc0291acd052
 )
 
 set(SDL_TEST OFF CACHE BOOL "" FORCE)
