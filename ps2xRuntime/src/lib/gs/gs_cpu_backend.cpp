@@ -3057,6 +3057,13 @@ GSCpuBackend::TextureSampler GSCpuBackend::MakeTextureSampler(const GSDrawState 
     return sampler;
 }
 
+// The triangle rasterizer has a batched path and a per-pixel path that must write the same pixels, and
+// row-band parallel drawing must match serial drawing. Fast floating-point math lets the compiler round
+// the same interpolation differently in each path, so these functions keep strict IEEE semantics.
+#if defined(_MSC_VER)
+#pragma float_control(precise, on, push)
+#endif
+
 uint32_t GSCpuBackend::SampleTexture(const TextureSampler &sampler, float s, float t, float q, uint16_t u, uint16_t v)
 {
     const int texW = sampler.texW;
@@ -3695,6 +3702,10 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
         }
     }
 }
+
+#if defined(_MSC_VER)
+#pragma float_control(pop)
+#endif
 
 void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch, const RasterContext &raster)
 {
