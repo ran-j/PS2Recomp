@@ -50,6 +50,7 @@ namespace ps2recomp
         uint32_t fallthroughPc() const;
         bool hasRealDelaySlot() const;
         bool isLikelyBranch() const;
+        bool isAlwaysTakenBranch() const;
         bool isCallLikeEdge() const;
         bool isInternalTarget(uint32_t target) const;
         std::vector<uint32_t> resolvedLocalIndirectTargets() const;

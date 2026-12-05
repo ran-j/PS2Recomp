@@ -500,6 +500,74 @@ void register_code_generator_tests()
         t.IsTrue(generated.find("goto label_2004;") != std::string::npos, "branch to delay slot should use goto");
     });
 
+    tc.Run("resuming in the delay slot of an always-taken branch continues at the target", [](TestCase &t) {
+        Function func;
+        func.name = "resume_always_taken";
+        func.start = 0x3000;
+        func.end = 0x3020;
+        func.isRecompiled = true;
+        func.isStub = false;
+
+        // 0x3000: beq $1,$1, 0x300c      (makes the delay slot below an entry point)
+        // 0x3004: nop                    (its delay slot)
+        // 0x3008: b 0x3000               (beq $0,$0: always taken)
+        // 0x300c: addiu $v0,$zero,1      (delay slot of the b, resume entry)
+        // 0x3010: nop                    (fallthrough, never reached on hardware)
+        Instruction alwaysTaken = makeBranch(0x3008, static_cast<uint32_t>(-3)); // target = 0x300c - 12 = 0x3000
+        alwaysTaken.rs = 0;
+        alwaysTaken.rt = 0;
+
+        std::vector<Instruction> instructions;
+        instructions.push_back(makeBranch(0x3000, 2)); // target = 0x3004 + 8 = 0x300c
+        instructions.push_back(makeNop(0x3004));
+        instructions.push_back(alwaysTaken);
+        instructions.push_back(makeAddiu(0x300c, 2, 0, 1));
+        instructions.push_back(makeNop(0x3010));
+
+        CodeGenerator gen({}, {});
+        std::string generated = gen.generateFunction(func, instructions, false);
+        printGeneratedCode("resuming in the delay slot of an always-taken branch continues at the target", generated);
+
+        const size_t resumeEntry = generated.find("if (ctx->pc == 0x300Cu) {");
+        t.IsTrue(resumeEntry != std::string::npos, "delay slot that is an entry point should get a resume entry");
+        const std::string resumeBlock = generated.substr(resumeEntry, generated.find("\n    }\n", resumeEntry) - resumeEntry);
+        t.IsTrue(resumeBlock.find("goto label_3000;") != std::string::npos,
+                 "resume entry should continue at the branch target");
+        t.IsTrue(resumeBlock.find("ctx->pc = 0x3010u;") == std::string::npos,
+                 "resume entry must not fall through past an always-taken branch");
+    });
+
+    tc.Run("resuming in the delay slot of a conditional branch still falls through", [](TestCase &t) {
+        Function func;
+        func.name = "resume_conditional";
+        func.start = 0x3100;
+        func.end = 0x3120;
+        func.isRecompiled = true;
+        func.isStub = false;
+
+        // Same layout as above, but 0x3108 is beq $1,$2: it may not be taken, so the resume entry falls through.
+        Instruction conditional = makeBranch(0x3108, static_cast<uint32_t>(-3)); // target = 0x310c - 12 = 0x3100
+        conditional.rs = 1;
+        conditional.rt = 2;
+
+        std::vector<Instruction> instructions;
+        instructions.push_back(makeBranch(0x3100, 2)); // target = 0x310c
+        instructions.push_back(makeNop(0x3104));
+        instructions.push_back(conditional);
+        instructions.push_back(makeAddiu(0x310c, 2, 0, 1));
+        instructions.push_back(makeNop(0x3110));
+
+        CodeGenerator gen({}, {});
+        std::string generated = gen.generateFunction(func, instructions, false);
+        printGeneratedCode("resuming in the delay slot of a conditional branch still falls through", generated);
+
+        const size_t resumeEntry = generated.find("if (ctx->pc == 0x310Cu) {");
+        t.IsTrue(resumeEntry != std::string::npos, "delay slot that is an entry point should get a resume entry");
+        const std::string resumeBlock = generated.substr(resumeEntry, generated.find("\n    }\n", resumeEntry) - resumeEntry);
+        t.IsTrue(resumeBlock.find("ctx->pc = 0x3110u;") != std::string::npos,
+                 "resume entry of a conditional branch should continue after the branch");
+    });
+
     tc.Run("control-flow analysis keeps same-function JAL target internal and promotes only the return pc", [](TestCase &t) {
         Function func;
         func.name = "same_function_call";
