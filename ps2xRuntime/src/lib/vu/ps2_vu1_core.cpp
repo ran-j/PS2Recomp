@@ -1719,6 +1719,12 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         else
         {
             execUpper(decoded.upper);
+            // vf0 is constant. Microcode uses it as a discard destination to keep
+            // only the MAC flags, so the lower instruction must still read (0,0,0,1).
+            m_state.vf[0][0] = 0.0f;
+            m_state.vf[0][1] = 0.0f;
+            m_state.vf[0][2] = 0.0f;
+            m_state.vf[0][3] = 1.0f;
             execLower(decoded.lower, vuData, dataSize, gs, memory, decoded.upper);
         }
 
