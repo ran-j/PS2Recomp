@@ -30,14 +30,11 @@ namespace ps2recomp
         case COP1_MT:
             return fmt::format("{{ uint32_t bits = GPR_U32(ctx, {}); std::memcpy(&ctx->f[{}], &bits, sizeof(bits)); }}", ft, fs);
         case COP1_CF:
-            if (fs == 31)
-                return fmt::format("SET_GPR_U32(ctx, {}, ctx->fcr31);", ft); // FCR31 contains status/control
-            if (fs == 0)
-                return fmt::format("SET_GPR_U32(ctx, {}, 0x00000000);", ft); // FCR0 is the FPU implementation register
-            return fmt::format("SET_GPR_U32(ctx, {}, 0); // Unimplemented FCR{}", ft, fs);
+            // FCR0-15 read the FPU revision, FCR16-31 read FCR31 (see ps2_fcr_read).
+            return fmt::format("SET_GPR_U32(ctx, {}, ps2_fcr_read({}u, ctx->fcr31));", ft, fs);
         case COP1_CT:
             if (fs == 31)
-                return fmt::format("ctx->fcr31 = GPR_U32(ctx, {}) & 0x0183FFFF;", ft);
+                return fmt::format("ctx->fcr31 = GPR_U32(ctx, {}) & PS2_FCR31_WRITABLE;", ft);
             else
                 return fmt::format("// CTC1 to FCR{} ignored", fs);
             return "";
@@ -54,12 +51,14 @@ namespace ps2recomp
                 return fmt::format("ctx->f[{}] = FPU_MUL_S(ctx->f[{}], ctx->f[{}]);", fd, fs, ft);
             case COP1_S_DIV:
                 // The EE has no Inf/NaN: x/0 gives +-max (sign of fs xor ft), see ps2_fdiv.
-                return fmt::format("{{ if (ctx->f[{}] == 0.0f) ctx->fcr31 |= 0x100000; /* DZ flag */ "
+                // The flags are set from the operands before fd, which may be one of them, is written.
+                return fmt::format("{{ ps2_fdiv_flags(ctx->fcr31, ctx->f[{}], ctx->f[{}]); "
                                    "ctx->f[{}] = FPU_DIV_S(ctx->f[{}], ctx->f[{}]); }}",
-                                   ft, fd, fs, ft);
+                                   fs, ft, fd, fs, ft);
             case COP1_S_SQRT:
                 // The R5900 encodes SQRT.S as fd, ft (fs is zero), unlike MIPS-I's fd, fs.
-                return fmt::format("ctx->f[{}] = FPU_SQRT_S(ctx->f[{}]);", fd, ft);
+                return fmt::format("{{ ps2_fsqrt_flags(ctx->fcr31, ctx->f[{}]); ctx->f[{}] = FPU_SQRT_S(ctx->f[{}]); }}",
+                                   ft, fd, ft);
             case COP1_S_ABS:
                 return fmt::format("ctx->f[{}] = FPU_ABS_S(ctx->f[{}]);", fd, fs);
             case COP1_S_MOV:
@@ -78,7 +77,9 @@ namespace ps2recomp
                 return fmt::format("{{ int32_t tmp = FPU_CVT_W_S(ctx->f[{}]); std::memcpy(&ctx->f[{}], &tmp, sizeof(tmp)); }}", fs, fd);
             case COP1_S_RSQRT:
                 // RSQRT.S fd, fs, ft computes fs / sqrt(ft), not 1 / sqrt(fs).
-                return fmt::format("ctx->f[{}] = FPU_RSQRT_S(ctx->f[{}], ctx->f[{}]);", fd, fs, ft);
+                return fmt::format("{{ ps2_frsqrt_flags(ctx->fcr31, ctx->f[{}], ctx->f[{}]); "
+                                   "ctx->f[{}] = FPU_RSQRT_S(ctx->f[{}], ctx->f[{}]); }}",
+                                   fs, ft, fd, fs, ft);
             case COP1_S_ADDA:
                 return fmt::format("FPU_SET_ACC(ctx, FPU_ADD_S(ctx->f[{}], ctx->f[{}]));", fs, ft);
             case COP1_S_SUBA:

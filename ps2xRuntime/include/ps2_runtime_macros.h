@@ -311,6 +311,53 @@ inline float ps2_frsqrt(float a, float b)
     return ps2_fall_normal(a, b, r) ? r : ps2_frsqrt_slow(a, b);
 }
 
+// FCR31 bits as the EE Core Users Manual names them.
+constexpr uint32_t PS2_FCR31_I = 0x00020000u;  // invalid operation
+constexpr uint32_t PS2_FCR31_D = 0x00010000u;  // division by zero
+constexpr uint32_t PS2_FCR31_SI = 0x00000040u; // sticky I
+constexpr uint32_t PS2_FCR31_SD = 0x00000020u; // sticky D
+// Only these FCR31 bits can be written (C, I, D, O, U and the four sticky flags); bits 0 and 24 always read as 1.
+// FCR0 to FCR15 read the FPU revision, FCR16 to FCR31 read FCR31. All measured on hardware (ps2autotests ee_fpu/fcr).
+constexpr uint32_t PS2_FCR31_WRITABLE = 0x0083C078u;
+constexpr uint32_t PS2_FCR31_READ_ONES = 0x01000001u;
+constexpr uint32_t PS2_FCR0_REVISION = 0x00002E30u;
+
+// What CFC1 returns for FCR number fcr, given the stored FCR31.
+inline uint32_t ps2_fcr_read(uint32_t fcr, uint32_t fcr31)
+{
+    return fcr < 16u ? PS2_FCR0_REVISION : ((fcr31 & PS2_FCR31_WRITABLE) | PS2_FCR31_READ_ONES);
+}
+
+// A zero exponent counts as zero, as in the divide helpers above.
+inline bool ps2_fzero(float x)
+{
+    return (std::bit_cast<uint32_t>(x) & PS2_FLOAT_EXP_MASK) == 0u;
+}
+
+// Flags of DIV.S fs / ft: 0/0 sets I and SI, x/0 sets D and SD. I and D are cleared first.
+inline void ps2_fdiv_flags(uint32_t &fcr31, float fs, float ft)
+{
+    fcr31 &= ~(PS2_FCR31_I | PS2_FCR31_D);
+    if (ps2_fzero(ft))
+        fcr31 |= ps2_fzero(fs) ? (PS2_FCR31_I | PS2_FCR31_SI) : (PS2_FCR31_D | PS2_FCR31_SD);
+}
+
+// Flags of SQRT.S ft: a set sign bit sets I and SI. I and D are cleared first.
+inline void ps2_fsqrt_flags(uint32_t &fcr31, float ft)
+{
+    fcr31 &= ~(PS2_FCR31_I | PS2_FCR31_D);
+    if (std::bit_cast<uint32_t>(ft) & PS2_FLOAT_SIGN_MASK)
+        fcr31 |= PS2_FCR31_I | PS2_FCR31_SI;
+}
+
+// Flags of RSQRT.S fs / sqrt(ft): the SQRT.S flags for ft, then the DIV.S zero-divisor flags.
+inline void ps2_frsqrt_flags(uint32_t &fcr31, float fs, float ft)
+{
+    ps2_fsqrt_flags(fcr31, ft);
+    if (ps2_fzero(ft))
+        fcr31 |= ps2_fzero(fs) ? (PS2_FCR31_I | PS2_FCR31_SI) : (PS2_FCR31_D | PS2_FCR31_SD);
+}
+
 enum class Ps2VecOp
 {
     Add,
