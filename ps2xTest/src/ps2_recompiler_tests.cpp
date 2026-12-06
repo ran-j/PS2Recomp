@@ -1961,6 +1961,50 @@ void register_ps2_recompiler_tests()
             std::filesystem::remove(mapPath, removeError);
         });
 
+        tc.Run("ghidra map skips entries whose start is not 4-byte aligned", [](TestCase &t) {
+            // Issue #171: one odd entry (Gran Turismo 4 had FUN_0100015e) made the whole recompile fail later
+            // with "Unaligned function table entry".
+            const auto uniqueSuffix = std::to_string(
+                static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count()));
+            const std::filesystem::path elfPath =
+                std::filesystem::temp_directory_path() / ("ps2recomp-ghidra-unaligned-" + uniqueSuffix + ".elf");
+            const std::filesystem::path mapPath =
+                std::filesystem::temp_directory_path() / ("ps2recomp-ghidra-unaligned-" + uniqueSuffix + ".csv");
+
+            const bool writeOk = writeMinimalMipsElfWithJalFallbackTarget(elfPath);
+            t.IsTrue(writeOk, "temporary ELF should be generated");
+            if (!writeOk)
+            {
+                return;
+            }
+
+            ElfParser parser(elfPath.string());
+            const bool parseOk = parser.parse();
+            t.IsTrue(parseOk, "generated ELF should parse");
+
+            {
+                std::ofstream mapFile(mapPath);
+                mapFile << "name,start,end,size\n";
+                mapFile << "FUN_00100000,0x00100000,0x00100010,0x10\n";
+                mapFile << "FUN_00100006,0x00100006,0x00100010,0xa\n";
+            }
+
+            const bool mapLoaded = parseOk && parser.loadGhidraFunctionMap(mapPath.string());
+            t.IsTrue(mapLoaded, "ghidra map should still load its aligned entries");
+
+            const auto functions = parser.extractFunctions();
+            const bool hasAligned = std::any_of(functions.begin(), functions.end(),
+                                                [](const Function &fn) { return fn.start == 0x00100000u; });
+            const bool hasUnaligned = std::any_of(functions.begin(), functions.end(),
+                                                  [](const Function &fn) { return (fn.start & 3u) != 0u; });
+            t.IsTrue(hasAligned, "the aligned map entry should become a function");
+            t.IsFalse(hasUnaligned, "an unaligned map entry must not become a function");
+
+            std::error_code removeError;
+            std::filesystem::remove(elfPath, removeError);
+            std::filesystem::remove(mapPath, removeError);
+        });
+
         tc.Run("elf parser discovers address-taken callbacks in stripped ELFs", [](TestCase &t) {
             const auto uniqueSuffix = std::to_string(
                 static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count()));
