@@ -406,6 +406,50 @@ namespace
                       "once interrupts are back on, the higher-priority thread must run");
     }
 
+    bool testReleaseWaitThreadInterruptsTheWait()
+    {
+        // ps2autotests kernel/iop/thread/releasewait: the released wait call returns KE_RELEASE_WAIT (-418)
+        // and a thread that is not waiting is refused with KE_NOT_WAIT (-416).
+        IopMemory memory;
+        IopKernel kernel(memory);
+        kernel.reset();
+
+        constexpr uint32_t semaphoreDescriptor = 0x3100u;
+        memory.write32(semaphoreDescriptor + 0u, 0u);
+        memory.write32(semaphoreDescriptor + 4u, 0u);
+        memory.write32(semaphoreDescriptor + 8u, 0u); // initial count
+        memory.write32(semaphoreDescriptor + 12u, 1u);
+        IopCpuState create{};
+        create.gpr[4] = semaphoreDescriptor;
+        if (!expect(kernel.dispatchSemaphoreImport(4u, create), "CreateSema was not handled"))
+            return false;
+        const int semaphore = static_cast<int>(create.gpr[2]);
+
+        const int waiter = startTestThread(kernel, memory, 0x3000u, 0x10000u, 20u);
+        IopThread *running = kernel.beginNextReady(0u);
+        if (!expect(running != nullptr && running->id == waiter, "the waiter should run"))
+            return false;
+        running->cpu.gpr[4] = static_cast<uint32_t>(semaphore);
+        if (!expect(kernel.dispatchSemaphoreImport(8u, running->cpu), "WaitSema was not handled"))
+            return false;
+        IopThread &waitingThread = *running;
+        kernel.endTimeslice(waitingThread, kThreadReturnSentinel);
+
+        IopCpuState release{};
+        release.gpr[4] = static_cast<uint32_t>(waiter);
+        if (!expect(kernel.dispatchThreadImport(18u, release, 0u), "ReleaseWaitThread was not handled") ||
+            !expect(release.gpr[2] == 0u, "releasing a waiting thread should succeed") ||
+            !expect(static_cast<int32_t>(waitingThread.cpu.gpr[2]) == -418,
+                    "the released WaitSema must return KE_RELEASE_WAIT, not success"))
+            return false;
+
+        release = {};
+        release.gpr[4] = static_cast<uint32_t>(waiter);
+        return expect(kernel.dispatchThreadImport(18u, release, 0u), "ReleaseWaitThread was not handled") &&
+               expect(static_cast<int32_t>(release.gpr[2]) == -416,
+                      "releasing a thread that is not waiting should fail with KE_NOT_WAIT");
+    }
+
     bool testRpcServerKeepsItsThreadPriority()
     {
         // An RPC handler stands in for its server thread, so the emulator must know that thread's
@@ -877,7 +921,7 @@ int main()
         !testTimrmanPeriodicCallback() || !testSio2MemoryCard() || !testSliceEndDoesNotHandTheCpuToAnEqualPriorityThread() ||
         !testSliceEndInsideCpuSuspendIntrResumesSameThread() || !testSpu2AutoDmaCompletesAtPlaybackRate() ||
         !testDmacmanDrivesSio2Dma() || !testSio2DualShock2() || !testSifGetOtherData() || !testUnalignedLoadPair() ||
-        !testRpcServerKeepsItsThreadPriority() || !testModuleStartArgumentsBuildArgv() ||
+        !testRpcServerKeepsItsThreadPriority() || !testReleaseWaitThreadInterruptsTheWait() || !testModuleStartArgumentsBuildArgv() ||
         !testPrintfAndSprintfExpandArguments() || !testLookCtypeTableClassifiesCharacters())
         return 1;
     std::cout << "ps2xIOP import tests passed\n";
