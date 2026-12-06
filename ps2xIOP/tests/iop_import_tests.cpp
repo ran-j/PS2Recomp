@@ -406,6 +406,41 @@ namespace
                       "once interrupts are back on, the higher-priority thread must run");
     }
 
+    bool testDeleteThreadOnlyDeletesDormantThreads()
+    {
+        // ps2autotests kernel/iop/thread/delete: DeleteThread fails with KE_NOT_DORMANT (-414) for the
+        // current thread and for a started thread, and succeeds once the thread is terminated.
+        IopMemory memory;
+        IopKernel kernel(memory);
+        kernel.reset();
+
+        const int worker = startTestThread(kernel, memory, 0x3000u, 0x10000u, 20u);
+        IopThread *running = kernel.beginNextReady(0u);
+        if (!expect(running != nullptr && running->id == worker, "the worker should run"))
+            return false;
+
+        const auto deleteThread = [&](int id)
+        {
+            IopCpuState call{};
+            call.gpr[4] = static_cast<uint32_t>(id);
+            return kernel.dispatchThreadImport(5u, call, 0u) ? static_cast<int32_t>(call.gpr[2]) : 1;
+        };
+        if (!expect(deleteThread(worker) == -414, "deleting the running thread must fail with KE_NOT_DORMANT") ||
+            !expect(kernel.threadCount() == 1u && kernel.inThread(), "the running thread must survive"))
+            return false;
+        kernel.endTimeslice(*running, kThreadReturnSentinel);
+
+        if (!expect(deleteThread(worker) == -414, "deleting a ready thread must fail with KE_NOT_DORMANT"))
+            return false;
+
+        IopCpuState terminate{};
+        terminate.gpr[4] = static_cast<uint32_t>(worker);
+        if (!expect(kernel.dispatchThreadImport(11u, terminate, 0u), "TerminateThread was not handled"))
+            return false;
+        return expect(deleteThread(worker) == 0, "deleting a terminated thread should succeed") &&
+               expect(kernel.threadCount() == 0u, "the deleted thread should be gone");
+    }
+
     bool testRpcServerKeepsItsThreadPriority()
     {
         // An RPC handler stands in for its server thread, so the emulator must know that thread's
@@ -877,7 +912,7 @@ int main()
         !testTimrmanPeriodicCallback() || !testSio2MemoryCard() || !testSliceEndDoesNotHandTheCpuToAnEqualPriorityThread() ||
         !testSliceEndInsideCpuSuspendIntrResumesSameThread() || !testSpu2AutoDmaCompletesAtPlaybackRate() ||
         !testDmacmanDrivesSio2Dma() || !testSio2DualShock2() || !testSifGetOtherData() || !testUnalignedLoadPair() ||
-        !testRpcServerKeepsItsThreadPriority() || !testModuleStartArgumentsBuildArgv() ||
+        !testRpcServerKeepsItsThreadPriority() || !testDeleteThreadOnlyDeletesDormantThreads() || !testModuleStartArgumentsBuildArgv() ||
         !testPrintfAndSprintfExpandArguments() || !testLookCtypeTableClassifiesCharacters())
         return 1;
     std::cout << "ps2xIOP import tests passed\n";
