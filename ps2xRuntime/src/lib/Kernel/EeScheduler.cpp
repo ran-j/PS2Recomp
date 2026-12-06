@@ -1671,6 +1671,8 @@ void EeScheduler::makeDormant(GuestThread &item)
     removeReady(item);
     removeFromWaitObject(item);
     item.status = EeThreadStatus::Dormant;
+    // The EE kernel drops a ChangeThreadPriority when the thread exits or is terminated.
+    item.currentPriority = item.initialPriority;
     item.wait = {};
     item.resumeCompletion = {};
     item.suspendCount = 0;

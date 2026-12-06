@@ -668,6 +668,29 @@ void register_ps2_runtime_kernel_tests()
                       "the scheduler must publish guest execution only around the active guest call");
         });
 
+        tc.Run("terminating a thread restores its initial priority", [](TestCase &t)
+        {
+            // Real hardware (ps2autotests tests/kernel/ee/thread/terminate.expected and exit.expected):
+            // a thread whose priority was changed is back at its initial priority once dormant.
+            TestEnv env;
+            EeScheduler &ee = env.runtime.eeScheduler();
+            ee.reset(env.rdram.data(), env.ctx);
+            ee.bindMainContextForSyscall(env.ctx, env.rdram.data());
+
+            const int id = ee.createThread(EeThreadCreateParams{0u, K_SCHED_HIGH, 0x24000u, 0x800u,
+                                                                 0u, 50, 0u});
+            t.Equals(ee.startThread(id, 0u, env.ctx, false), KE_OK, "StartThread should make the thread ready");
+            int oldPriority = 0;
+            t.Equals(ee.changePriority(id, 60, false, oldPriority), KE_OK, "ChangeThreadPriority should succeed");
+            t.Equals(ee.thread(id)->currentPriority, 60, "the ready thread should run at the new priority");
+
+            uint32_t ownedStack = 0u;
+            t.Equals(ee.terminateThread(id, ownedStack, false), KE_OK, "TerminateThread should make the thread dormant");
+            t.Equals(ee.thread(id)->currentPriority, 50,
+                     "a dormant thread should be back at its initial priority");
+            t.Equals(ee.thread(id)->initialPriority, 50, "the initial priority must not change");
+        });
+
         tc.Run("thread lifecycle, nested suspend, WAIT-SUSPEND, and wakeup count are centralized", [](TestCase &t)
         {
             TestEnv env;
