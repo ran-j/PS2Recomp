@@ -32,6 +32,8 @@ namespace
     constexpr int KE_RELEASE_WAIT = -418;
     constexpr uint32_t K_SEMA_WAIT_READY_ADDR = 0x1900u;
 
+    constexpr int THS_RUN = 0x01;
+    constexpr int THS_READY = 0x02;
     constexpr int THS_WAIT = 0x04;
     constexpr int THS_SUSPEND = 0x08;
     constexpr int THS_WAITSUSPEND = 0x0C;
@@ -1145,6 +1147,52 @@ void register_ps2_runtime_kernel_tests()
             t.Equals(setupSp & 0xFu, 0u, "SetupThread should always return a 16-byte aligned stack pointer");
         });
 
+        tc.Run("EE thread syscalls return the thread id or status like the real kernel", [](TestCase &t)
+        {
+            // Expected values come from ps2autotests tests/kernel/ee/thread/*.expected (real hardware).
+            TestEnv env;
+            env.runtime.registerFunction(K_SCHED_HIGH, schedulerHigh);
+
+            EeThreadCreateAbi threadParam{};
+            threadParam.func = K_SCHED_HIGH;
+            threadParam.stack = 0x00018000u;
+            threadParam.stack_size = 0x1000;
+            threadParam.initial_priority = 120;
+            std::memcpy(env.rdram.data() + K_PARAM_ADDR, &threadParam, sizeof(threadParam));
+            setRegU32(env.ctx, 4, K_PARAM_ADDR);
+            CreateThread(env.rdram.data(), &env.ctx, &env.runtime);
+            const int threadId = getRegS32(env.ctx, 2);
+            t.IsTrue(threadId >= 2, "CreateThread should return a new thread id");
+
+            setRegU32(env.ctx, 4, static_cast<uint32_t>(threadId));
+            setRegU32(env.ctx, 5, K_STATUS_ADDR);
+            ReferThreadStatus(env.rdram.data(), &env.ctx, &env.runtime);
+            t.Equals(getRegS32(env.ctx, 2), THS_DORMANT, "ReferThreadStatus should return the status of a new thread");
+
+            setRegU32(env.ctx, 4, static_cast<uint32_t>(threadId));
+            setRegU32(env.ctx, 5, 0u);
+            StartThread(env.rdram.data(), &env.ctx, &env.runtime);
+            t.Equals(getRegS32(env.ctx, 2), threadId, "StartThread should return the thread id");
+
+            setRegU32(env.ctx, 4, static_cast<uint32_t>(threadId));
+            WakeupThread(env.rdram.data(), &env.ctx, &env.runtime);
+            t.Equals(getRegS32(env.ctx, 2), threadId, "WakeupThread should return the thread id");
+
+            setRegU32(env.ctx, 4, static_cast<uint32_t>(threadId));
+            setRegU32(env.ctx, 5, 0u);
+            ReferThreadStatus(env.rdram.data(), &env.ctx, &env.runtime);
+            t.Equals(getRegS32(env.ctx, 2), THS_READY,
+                     "ReferThreadStatus with a null struct should still return the status");
+
+            setRegU32(env.ctx, 4, static_cast<uint32_t>(threadId));
+            TerminateThread(env.rdram.data(), &env.ctx, &env.runtime);
+            t.Equals(getRegS32(env.ctx, 2), threadId, "TerminateThread should return the thread id");
+
+            setRegU32(env.ctx, 4, static_cast<uint32_t>(threadId));
+            DeleteThread(env.rdram.data(), &env.ctx, &env.runtime);
+            t.Equals(getRegS32(env.ctx, 2), threadId, "DeleteThread should return the thread id");
+        });
+
         tc.Run("SetupThread exposes stable main stack metadata through ReferThreadStatus", [](TestCase &t)
         {
             TestEnv env;
@@ -1171,7 +1219,7 @@ void register_ps2_runtime_kernel_tests()
             setRegU32(env.ctx, 5, K_STATUS_ADDR);
             t.IsTrue(callSyscall(0x30u, env.rdram.data(), &env.ctx, &env.runtime),
                      "ReferThreadStatus syscall should dispatch");
-            t.Equals(getRegS32(env.ctx, 2), KE_OK, "ReferThreadStatus should accept the current-thread id alias");
+            t.Equals(getRegS32(env.ctx, 2), THS_RUN, "ReferThreadStatus should accept the current-thread id alias");
 
             EeThreadStatusAbi status{};
             std::memcpy(&status, env.rdram.data() + K_STATUS_ADDR, sizeof(status));
