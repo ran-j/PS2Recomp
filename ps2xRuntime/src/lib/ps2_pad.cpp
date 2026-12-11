@@ -87,7 +87,10 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         data[4] = static_cast<uint8_t>(128 + rx * 127);
         data[5] = static_cast<uint8_t>(128 + ry * 127);
     }
-    else
+
+    // Read the keyboard even when a controller is connected. A key and a controller button that
+    // map to the same PS2 button both press it. raylib reports a controller that GLFW has no
+    // mapping for as available, but reads all of its buttons as released.
     {
         if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_W))
             clearBit(PAD_UP);
