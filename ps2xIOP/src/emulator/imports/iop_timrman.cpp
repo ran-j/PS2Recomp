@@ -436,6 +436,7 @@ namespace ps2x::iop::detail
                 continue;
 
             const Callback callback = compareDue ? timer.compareCallback : timer.overflowCallback;
+            const uint64_t dueCycle = compareDue ? timer.compareCycle : timer.overflowCycle;
             timer.compareCycle = UINT64_MAX;
             timer.overflowCycle = UINT64_MAX;
             const uint32_t result = callback.function != 0u
@@ -456,8 +457,12 @@ namespace ps2x::iop::detail
             }
             if (compareDue)
                 timer.compare = timer.width == 16u ? (result & 0xFFFFu) : result;
+            // The hardware counter restarted at the match (dueCycle), not when the handler ran, so the
+            // service latency must not stretch the next period. If the service came a whole period
+            // late or more, restart from now instead of firing a burst of overdue callbacks.
+            const uint64_t period = ticksToCycles(timer, compareDue ? timer.compare : 0u);
             timer.counterBase = 0u;
-            timer.counterBaseCycle = currentCycle;
+            timer.counterBaseCycle = currentCycle - dueCycle < period ? dueCycle : currentCycle;
             schedule(timer, currentCycle);
         }
 

@@ -3,11 +3,19 @@
 #include "ps2recomp/instructions.h"
 #include "ps2recomp/ps2_recompiler.h"
 #include "ps2recomp/types.h"
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <regex>
 #include <sstream>
 #include <utility>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(USE_SSE2NEON)
+#include "sse2neon.h"
+#else
+#include <immintrin.h>
+#endif
 
 using namespace ps2recomp;
 
@@ -289,6 +297,33 @@ void register_code_generator_tests()
         generated = gen.translateInstruction(mult);
         t.IsTrue(generated.find("SET_GPR_S32(") == std::string::npos,
                  "MULT should not write rd when rd is zero");
+    });
+
+    tc.Run("R5900 MOVZ/MOVN move the low 64 bits and keep rd's upper half", [](TestCase &t) {
+        CodeGenerator gen({}, {});
+
+        Instruction movz{};
+        movz.opcode = OPCODE_SPECIAL;
+        movz.function = SPECIAL_MOVZ;
+        movz.rs = 4;
+        movz.rt = 5;
+        movz.rd = 3;
+
+        std::string generated = gen.translateInstruction(movz);
+        printGeneratedCode("R5900 MOVZ", generated);
+        t.IsTrue(generated.find("if (GPR_U64(ctx, 5) == 0) SET_GPR_U64(ctx, 3, GPR_U64(ctx, 4));") != std::string::npos,
+                 "MOVZ should move the low 64 bits of rs into rd when rt is zero");
+        t.IsTrue(generated.find("SET_GPR_VEC") == std::string::npos,
+                 "MOVZ must not copy all 128 bits");
+
+        Instruction movn = movz;
+        movn.function = SPECIAL_MOVN;
+        generated = gen.translateInstruction(movn);
+        printGeneratedCode("R5900 MOVN", generated);
+        t.IsTrue(generated.find("if (GPR_U64(ctx, 5) != 0) SET_GPR_U64(ctx, 3, GPR_U64(ctx, 4));") != std::string::npos,
+                 "MOVN should move the low 64 bits of rs into rd when rt is non-zero");
+        t.IsTrue(generated.find("SET_GPR_VEC") == std::string::npos,
+                 "MOVN must not copy all 128 bits");
     });
 
     tc.Run("R5900 MMI MULT1 writes rd when rd is non-zero", [](TestCase &t) {
@@ -1020,6 +1055,24 @@ void register_code_generator_tests()
             t.IsTrue(ctc1Code.find("ignored") == std::string::npos, "CTC1 FCR31 should not be ignored");
         });
 
+        tc.Run("SQRT.S reads its operand from ft", [](TestCase &t) {
+            CodeGenerator gen({}, {});
+
+            // 0x46160504: sqrt.s $f20, $f22 as the EE encodes it, with the fs field zero.
+            Instruction sqrt{};
+            sqrt.opcode = OPCODE_COP1;
+            sqrt.rs = COP1_S;
+            sqrt.rt = 22;
+            sqrt.rd = 0;
+            sqrt.sa = 20;
+            sqrt.function = COP1_S_SQRT;
+
+            std::string code = gen.translateInstruction(sqrt);
+            printGeneratedCode("SQRT.S reads its operand from ft", code);
+            t.IsTrue(code.find("ctx->f[20] = FPU_SQRT_S(ctx->f[22])") != std::string::npos,
+                     "SQRT.S should take the square root of ft into fd");
+        });
+
         tc.Run("VU CFC2/CTC2 access VI registers directly", [](TestCase& t)
             {
                 CodeGenerator gen({}, {});
@@ -1266,8 +1319,127 @@ void register_code_generator_tests()
             }
         });
 
+        tc.Run("MMI halfword shift immediates use sa[3:0]", [](TestCase &t) {
+            CodeGenerator gen({}, {});
+
+            // Inputs and results are the ps2autotests constants and real-PS2 results from
+            // tests/cpu/ee_simd/logic.expected. Words are listed low to high (w0..w3); logic.expected
+            // prints them high to low. Rows marked "derived" are not in logic.expected and follow
+            // the same sa[3:0] rule (PCSX2 and DobieStation also mask with 0xF).
+            constexpr uint32_t kOnes[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}; // -1
+            constexpr uint32_t kOne[4] = {0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u};  // C_ONE
+            constexpr uint32_t kS16Min[4] = {0xFFFF8000u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}; // C_S16_MIN
+
+            struct HalfwordShiftCase
+            {
+                const char *name;
+                uint8_t function;
+                const uint32_t *input;
+                uint8_t sa;
+                uint32_t expected[4];
+            };
+
+            const std::vector<HalfwordShiftCase> cases = {
+                {"PSLLH", MMI_PSLLH, kOne, 0, {0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u}},
+                {"PSLLH", MMI_PSLLH, kOnes, 1, {0xFFFEFFFEu, 0xFFFEFFFEu, 0xFFFEFFFEu, 0xFFFEFFFEu}},
+                {"PSLLH", MMI_PSLLH, kOnes, 15, {0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u}},
+                {"PSLLH", MMI_PSLLH, kOnes, 16, {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}},
+                {"PSLLH", MMI_PSLLH, kOnes, 17, {0xFFFEFFFEu, 0xFFFEFFFEu, 0xFFFEFFFEu, 0xFFFEFFFEu}}, // derived
+                {"PSLLH", MMI_PSLLH, kOnes, 31, {0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u}},
+                {"PSLLH", MMI_PSLLH, kOne, 30, {0x00004000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+                {"PSLLH", MMI_PSLLH, kOne, 31, {0x00008000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+
+                {"PSRLH", MMI_PSRLH, kOne, 0, {0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u}},
+                {"PSRLH", MMI_PSRLH, kOnes, 1, {0x7FFF7FFFu, 0x7FFF7FFFu, 0x7FFF7FFFu, 0x7FFF7FFFu}},
+                {"PSRLH", MMI_PSRLH, kOnes, 15, {0x00010001u, 0x00010001u, 0x00010001u, 0x00010001u}},
+                {"PSRLH", MMI_PSRLH, kOnes, 16, {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}},
+                {"PSRLH", MMI_PSRLH, kOnes, 17, {0x7FFF7FFFu, 0x7FFF7FFFu, 0x7FFF7FFFu, 0x7FFF7FFFu}}, // derived
+                {"PSRLH", MMI_PSRLH, kOnes, 31, {0x00010001u, 0x00010001u, 0x00010001u, 0x00010001u}},
+                {"PSRLH", MMI_PSRLH, kS16Min, 3, {0x1FFF1000u, 0x1FFF1FFFu, 0x1FFF1FFFu, 0x1FFF1FFFu}},
+
+                {"PSRAH", MMI_PSRAH, kOne, 0, {0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u}},
+                {"PSRAH", MMI_PSRAH, kS16Min, 1, {0xFFFFC000u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}},  // derived
+                {"PSRAH", MMI_PSRAH, kS16Min, 3, {0xFFFFF000u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}},
+                {"PSRAH", MMI_PSRAH, kS16Min, 15, {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}}, // derived
+                {"PSRAH", MMI_PSRAH, kS16Min, 16, {0xFFFF8000u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}}, // derived
+                {"PSRAH", MMI_PSRAH, kS16Min, 17, {0xFFFFC000u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}}, // derived
+                {"PSRAH", MMI_PSRAH, kS16Min, 31, {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}}, // derived
+                {"PSRAH", MMI_PSRAH, kOnes, 16, {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}},
+                {"PSRAH", MMI_PSRAH, kOnes, 31, {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}},
+            };
+
+            const std::regex shiftPattern(R"(_mm_(slli|srli|srai)_epi16\(GPR_VEC\(ctx, 5\), (\d+)\))");
+
+            for (const HalfwordShiftCase &item : cases)
+            {
+                Instruction inst{};
+                inst.isMMI = true;
+                inst.opcode = OPCODE_MMI;
+                inst.function = item.function;
+                inst.rd = 3;
+                inst.rt = 5;
+                inst.sa = item.sa;
+
+                const std::string label = std::string(item.name) + " sa " + std::to_string(item.sa);
+                const std::string out = gen.translateInstruction(inst);
+
+                std::smatch match;
+                const bool found = std::regex_search(out, match, shiftPattern);
+                t.IsTrue(found, label + " should emit a 16-bit SSE shift of rt");
+                if (!found)
+                {
+                    continue;
+                }
+
+                // Run the emitted shift on the host to compare it with the PS2 result.
+                const int count = std::stoi(match[2].str());
+                const __m128i input = _mm_loadu_si128(reinterpret_cast<const __m128i *>(item.input));
+                __m128i result;
+                if (match[1] == "slli")
+                    result = _mm_slli_epi16(input, count);
+                else if (match[1] == "srli")
+                    result = _mm_srli_epi16(input, count);
+                else
+                    result = _mm_srai_epi16(input, count);
+
+                uint32_t words[4];
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(words), result);
+                for (int i = 0; i < 4; ++i)
+                {
+                    t.Equals(words[i], item.expected[i], label + " word " + std::to_string(i) + " should match the PS2");
+                }
+            }
+        });
+
+        tc.Run("MMI word shift immediates keep all five sa bits", [](TestCase &t) {
+            CodeGenerator gen({}, {});
+
+            const std::vector<std::pair<uint8_t, std::string>> cases = {
+                {MMI_PSLLW, "_mm_slli_epi32(GPR_VEC(ctx, 5), 31)"},
+                {MMI_PSRLW, "_mm_srli_epi32(GPR_VEC(ctx, 5), 31)"},
+                {MMI_PSRAW, "_mm_srai_epi32(GPR_VEC(ctx, 5), 31)"},
+            };
+
+            for (const auto &[function, expected] : cases)
+            {
+                Instruction inst{};
+                inst.isMMI = true;
+                inst.opcode = OPCODE_MMI;
+                inst.function = function;
+                inst.rd = 3;
+                inst.rt = 5;
+                inst.sa = 31;
+
+                const std::string out = gen.translateInstruction(inst);
+                t.IsTrue(out.find(expected) != std::string::npos, expected + " should be emitted for sa 31");
+            }
+        });
+
         tc.Run("VU0 macro mappings cover all S1/S2 enums", [](TestCase &t) {
             const std::vector<std::string> candidates = {
+#ifdef PS2X_RECOMP_INCLUDE_DIR
+                std::string(PS2X_RECOMP_INCLUDE_DIR) + "/ps2recomp/instructions.h",
+#endif
                 "ps2xRecomp/include/ps2recomp/instructions.h",
                 "../ps2xRecomp/include/ps2recomp/instructions.h",
                 "../../ps2xRecomp/include/ps2recomp/instructions.h"
@@ -1337,6 +1509,22 @@ void register_code_generator_tests()
             t.IsTrue(out.find("ctx->vu0_vf[7]") != std::string::npos, "S1 ft should come from rt");
             t.IsTrue(out.find("ctx->vu0_vf[3]") != std::string::npos, "S1 fd should come from sa");
             t.IsTrue(out.find("ctx->vu0_vf[27]") == std::string::npos, "S1 must not use rs(format) as register index");
+        });
+
+        tc.Run("VCALLMSR reads CMSAR0, not vi[27]", [](TestCase &t) {
+            Instruction inst{};
+            inst.opcode = OPCODE_COP2;
+            inst.rs = COP2_CO;
+            inst.rd = VU0_CR_CMSAR0; // "vcallmsr $vi27" encodes control register 27 in the is field
+            inst.function = VU0_S1_VCALLMSR;
+
+            CodeGenerator gen({}, {});
+            std::string out = gen.translateInstruction(inst);
+            printGeneratedCode("VCALLMSR reads CMSAR0, not vi[27]", out);
+
+            t.IsTrue(out.find("ctx->vu0_cmsar0") != std::string::npos, "VCALLMSR should read CMSAR0 where CTC2 stores it");
+            t.IsTrue(out.find("ctx->vi[") == std::string::npos, "VCALLMSR must not index the 16-entry vi array");
+            t.IsTrue(out.find("vu0StartMicroProgram") != std::string::npos, "VCALLMSR should start the microprogram");
         });
 
         tc.Run("VU0 S1 q/i forms keep mask and use sa as destination", [](TestCase &t) {
@@ -1719,6 +1907,34 @@ void register_code_generator_tests()
             t.IsTrue(generated.find("if (branch_taken_0x1200)") != std::string::npos, "should generate branch_taken variable and if for likely branch");
         });
 
+        tc.Run("sign branches compare the full 64-bit register", [](TestCase &t) {
+            // libmpeg polls IPU_CMD with ld and bgezl; a 32-bit test reads DATA bit 31 as BUSY.
+            const auto conditionFor = [](uint8_t opcode, uint8_t rt) {
+                Function func;
+                func.name = "sign_branch";
+                func.start = 0x1300;
+                func.end = 0x1310;
+                func.isRecompiled = true;
+                func.isStub = false;
+
+                Instruction br{};
+                br.address = 0x1300;
+                br.opcode = opcode;
+                br.rs = 17;
+                br.rt = rt;
+                br.simmediate = 1;
+                br.isBranch = true;
+                br.hasDelaySlot = true;
+
+                CodeGenerator gen({}, {});
+                return gen.generateFunction(func, {br, makeNop(0x1304), makeNop(0x1308)}, false);
+            };
+            t.IsTrue(conditionFor(OPCODE_REGIMM, REGIMM_BGEZL).find("GPR_S64(ctx, 17) >= 0") != std::string::npos, "bgezl should test 64 bits");
+            t.IsTrue(conditionFor(OPCODE_REGIMM, REGIMM_BLTZ).find("GPR_S64(ctx, 17) < 0") != std::string::npos, "bltz should test 64 bits");
+            t.IsTrue(conditionFor(OPCODE_BLEZ, 0).find("GPR_S64(ctx, 17) <= 0") != std::string::npos, "blez should test 64 bits");
+            t.IsTrue(conditionFor(OPCODE_BGTZ, 0).find("GPR_S64(ctx, 17) > 0") != std::string::npos, "bgtz should test 64 bits");
+        });
+
         tc.Run("JR $31 returns through dynamic target without broad local switch", [](TestCase &t) {
             Function func;
             func.name = "jr_ra_return";
@@ -1820,6 +2036,136 @@ void register_code_generator_tests()
                      "unresolved JR should hand the dynamic target back through ctx->pc");
             t.IsTrue(generated.find("PS2Runtime::GuestBranchKind::IndirectJump") != std::string::npos,
                      "unresolved non-RA JR should use indirect-jump diagnostics");
+        });
+
+        tc.Run("JR jump table bound check far above the table load still resolves", [](TestCase &t) {
+            // Mana Khemia 0x1C1D90: SLTIU on the case index sits ~50 instructions above the table load,
+            // past a long scheduled prologue. Missing it left the JR unresolved, and a case target in the
+            // next function had no entry, so the game stopped when it took that case.
+            constexpr uint32_t tableAddress = 0x00200000u;
+            constexpr uint32_t start = 0x1700u;
+            constexpr uint32_t prologueLength = 60u;
+
+            Function func;
+            func.name = "jr_far_bound_jump_table";
+            func.start = start;
+            func.isRecompiled = true;
+            func.isStub = false;
+
+            std::vector<Instruction> instructions;
+            uint32_t address = start;
+            auto push = [&](Instruction inst)
+            {
+                inst.address = address;
+                address += 4u;
+                instructions.push_back(inst);
+            };
+
+            Instruction index{}; // addiu t4, a1, -4
+            index.opcode = OPCODE_ADDIU;
+            index.rs = 5;
+            index.rt = 12;
+            index.immediate = 0xFFFCu;
+            index.simmediate = 0xFFFFFFFCu;
+            index.modificationInfo.modifiesGPR = true;
+            push(index);
+
+            Instruction bound{}; // sltiu t5, t4, 3
+            bound.opcode = OPCODE_SLTIU;
+            bound.rs = 12;
+            bound.rt = 13;
+            bound.immediate = 3u;
+            bound.simmediate = 3u;
+            bound.modificationInfo.modifiesGPR = true;
+            push(bound);
+
+            for (uint32_t i = 0; i < prologueLength; ++i)
+                push(makeNop(0));
+
+            Instruction lui{}; // lui t6, hi(table)
+            lui.opcode = OPCODE_LUI;
+            lui.rt = 14;
+            lui.immediate = static_cast<uint16_t>(tableAddress >> 16);
+            push(lui);
+
+            Instruction sll{}; // sll t7, t4, 2
+            sll.opcode = OPCODE_SPECIAL;
+            sll.function = SPECIAL_SLL;
+            sll.rd = 15;
+            sll.rt = 12;
+            sll.sa = 2;
+            push(sll);
+
+            Instruction addiu{}; // addiu t6, t6, lo(table)
+            addiu.opcode = OPCODE_ADDIU;
+            addiu.rs = 14;
+            addiu.rt = 14;
+            addiu.immediate = static_cast<uint16_t>(tableAddress & 0xFFFFu);
+            addiu.simmediate = addiu.immediate;
+            push(addiu);
+
+            Instruction addu{}; // addu t7, t7, t6
+            addu.opcode = OPCODE_SPECIAL;
+            addu.function = SPECIAL_ADDU;
+            addu.rs = 15;
+            addu.rt = 14;
+            addu.rd = 15;
+            push(addu);
+
+            Instruction lw{}; // lw t7, 0(t7)
+            lw.opcode = OPCODE_LW;
+            lw.rs = 15;
+            lw.rt = 15;
+            push(lw);
+
+            const uint32_t jrAddress = address;
+            push(makeJr(0, 15));
+            push(makeNop(0));
+            const uint32_t case0 = address;
+            push(makeNop(0));
+            const uint32_t case1 = address;
+            push(makeNop(0));
+            const uint32_t case2 = address;
+            push(makeNop(0));
+            func.end = address;
+
+            std::vector<uint8_t> table(12u);
+            const uint32_t targets[3] = {case0, case1, case2};
+            std::memcpy(table.data(), targets, sizeof(targets));
+            Section rodata{};
+            rodata.name = ".rodata";
+            rodata.address = tableAddress;
+            rodata.size = static_cast<uint32_t>(table.size());
+            rodata.isData = true;
+            rodata.isReadOnly = true;
+            rodata.data = table.data();
+
+            const std::vector<Symbol> symbols;
+            const std::vector<Section> sections{rodata}; // CodeGenerator keeps a reference to these
+            CodeGenerator gen(symbols, sections);
+            CodeGenerator::AnalysisResult analysis = gen.collectInternalBranchTargets(func, instructions);
+            t.IsTrue(analysis.jumpTableTargets.contains(jrAddress),
+                     "a bound check above a long prologue should still size the jump table");
+            if (analysis.jumpTableTargets.contains(jrAddress))
+            {
+                t.Equals(analysis.jumpTableTargets.at(jrAddress).size(), static_cast<size_t>(3),
+                         "all three table targets should be resolved");
+            }
+
+            // Once the index register is overwritten after the compare, that bound no longer applies.
+            std::vector<Instruction> clobbered = instructions;
+            Instruction overwrite{}; // addiu t4, zero, 9
+            overwrite.address = clobbered[2].address;
+            overwrite.opcode = OPCODE_ADDIU;
+            overwrite.rs = 0;
+            overwrite.rt = 12;
+            overwrite.immediate = 9u;
+            overwrite.simmediate = 9u;
+            overwrite.modificationInfo.modifiesGPR = true;
+            clobbered[2] = overwrite;
+            CodeGenerator::AnalysisResult clobberedAnalysis = gen.collectInternalBranchTargets(func, clobbered);
+            t.IsFalse(clobberedAnalysis.jumpTableTargets.contains(jrAddress),
+                      "a compare on an overwritten index must not be taken as the table bound");
         });
 
         tc.Run("configured jump table addresses drive JR dispatch targets", [](TestCase &t) {
