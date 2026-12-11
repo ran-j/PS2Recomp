@@ -2369,6 +2369,8 @@ struct GSCpuBackend::PixelPipeline
     uint8_t csel = 0;
     uint8_t dsel = 0;
     uint8_t fix = 0;
+    // COLCLAMP.CLAMP: 1 saturates each blended RGB channel to 0..255, 0 keeps its low 8 bits.
+    bool colorClamp = true;
     // Direct addressing for colour and depth; null falls back to the generic VRAM accessors.
     GSMem::PixelOffsetFn frameOffset = nullptr;
     GSMem::PixelOffsetFn depthOffset = nullptr;
@@ -2385,6 +2387,12 @@ void GSCpuBackend::WritePixel(const GSDrawState &state, int x, int y, int z, uin
 
 namespace
 {
+    // Converts one blended RGB channel to 8 bits the way COLCLAMP says (GS manual 3.9.2).
+    inline uint8_t blendedChannelToU8(int value, bool colorClamp)
+    {
+        return colorClamp ? GSInternal::clampU8(value) : static_cast<uint8_t>(value & 0xFF);
+    }
+
     inline uint32_t readTarget(uint32_t psm, const uint8_t *pixel)
     {
         switch (psm)
@@ -2624,9 +2632,9 @@ PS2_FORCE_INLINE bool GSCpuBackend::WritePixelFor(const PixelPipeline &pipe, int
                 int cAlpha = (csel == 0) ? a : (csel == 1) ? da
                                                            : fix;
 
-                r = clampU8(((pickRGB(asel, r, dr) - pickRGB(bsel, r, dr)) * cAlpha >> 7) + pickRGB(dsel, r, dr));
-                g = clampU8(((pickRGB(asel, g, dg) - pickRGB(bsel, g, dg)) * cAlpha >> 7) + pickRGB(dsel, g, dg));
-                b = clampU8(((pickRGB(asel, b, db) - pickRGB(bsel, b, db)) * cAlpha >> 7) + pickRGB(dsel, b, db));
+                r = blendedChannelToU8(((pickRGB(asel, r, dr) - pickRGB(bsel, r, dr)) * cAlpha >> 7) + pickRGB(dsel, r, dr), pipe.colorClamp);
+                g = blendedChannelToU8(((pickRGB(asel, g, dg) - pickRGB(bsel, g, dg)) * cAlpha >> 7) + pickRGB(dsel, g, dg), pipe.colorClamp);
+                b = blendedChannelToU8(((pickRGB(asel, b, db) - pickRGB(bsel, b, db)) * cAlpha >> 7) + pickRGB(dsel, b, db), pipe.colorClamp);
             }
             else
             {
@@ -2791,7 +2799,8 @@ uint32_t GSCpuBackend::WriteSpanFor(const PixelPipeline &pipe, int y, SpanPixels
                 const int32x4_t b = pick(bS, bD, cs, cd);
                 const int32x4_t d = pick(dS, dD, cs, cd);
                 const int32x4_t v = vaddq_s32(vshrq_n_s32(vmulq_s32(vsubq_s32(a, b), cAlpha), 7), d);
-                return vminq_s32(vmaxq_s32(v, zero), max);
+                // max is 255, so the AND keeps the low 8 bits when COLCLAMP is 0.
+                return pipe.colorClamp ? vminq_s32(vmaxq_s32(v, zero), max) : vandq_s32(v, max);
             };
             const int32x4_t br = channel(sr, dr);
             const int32x4_t bg = channel(sg, dg);
@@ -2828,9 +2837,9 @@ uint32_t GSCpuBackend::WriteSpanFor(const PixelPipeline &pipe, int y, SpanPixels
             };
             const int a = span.a[i];
             const int cAlpha = (pipe.csel == 0) ? a : (pipe.csel == 1) ? da : pipe.fix;
-            blendR[i] = clampU8(((pickRGB(pipe.asel, span.r[i], dr) - pickRGB(pipe.bsel, span.r[i], dr)) * cAlpha >> 7) + pickRGB(pipe.dsel, span.r[i], dr));
-            blendG[i] = clampU8(((pickRGB(pipe.asel, span.g[i], dg) - pickRGB(pipe.bsel, span.g[i], dg)) * cAlpha >> 7) + pickRGB(pipe.dsel, span.g[i], dg));
-            blendB[i] = clampU8(((pickRGB(pipe.asel, span.b[i], db) - pickRGB(pipe.bsel, span.b[i], db)) * cAlpha >> 7) + pickRGB(pipe.dsel, span.b[i], db));
+            blendR[i] = blendedChannelToU8(((pickRGB(pipe.asel, span.r[i], dr) - pickRGB(pipe.bsel, span.r[i], dr)) * cAlpha >> 7) + pickRGB(pipe.dsel, span.r[i], dr), pipe.colorClamp);
+            blendG[i] = blendedChannelToU8(((pickRGB(pipe.asel, span.g[i], dg) - pickRGB(pipe.bsel, span.g[i], dg)) * cAlpha >> 7) + pickRGB(pipe.dsel, span.g[i], dg), pipe.colorClamp);
+            blendB[i] = blendedChannelToU8(((pickRGB(pipe.asel, span.b[i], db) - pickRGB(pipe.bsel, span.b[i], db)) * cAlpha >> 7) + pickRGB(pipe.dsel, span.b[i], db), pipe.colorClamp);
         }
     }
 
@@ -2944,6 +2953,7 @@ GSCpuBackend::PixelPipeline GSCpuBackend::MakePixelPipeline(const GSDrawState &s
     pipe.csel = (alphaReg >> 4) & 3;
     pipe.dsel = (alphaReg >> 6) & 3;
     pipe.fix = static_cast<uint8_t>((alphaReg >> 32) & 0xFF);
+    pipe.colorClamp = (state.colclamp & 0x1ull) != 0ull;
     pipe.frameOffset = GSMem::TargetPixelOffset(pipe.fpsm);
     pipe.depthOffset = GSMem::TargetPixelOffset(pipe.zpsm);
     return pipe;
