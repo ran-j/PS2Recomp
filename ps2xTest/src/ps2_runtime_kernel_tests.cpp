@@ -32,6 +32,8 @@ namespace
     constexpr int KE_RELEASE_WAIT = -418;
     constexpr uint32_t K_SEMA_WAIT_READY_ADDR = 0x1900u;
 
+    constexpr int THS_RUN = 0x01;
+    constexpr int THS_READY = 0x02;
     constexpr int THS_WAIT = 0x04;
     constexpr int THS_SUSPEND = 0x08;
     constexpr int THS_WAITSUSPEND = 0x0C;
@@ -668,6 +670,29 @@ void register_ps2_runtime_kernel_tests()
                       "the scheduler must publish guest execution only around the active guest call");
         });
 
+        tc.Run("terminating a thread restores its initial priority", [](TestCase &t)
+        {
+            // Real hardware (ps2autotests tests/kernel/ee/thread/terminate.expected and exit.expected):
+            // a thread whose priority was changed is back at its initial priority once dormant.
+            TestEnv env;
+            EeScheduler &ee = env.runtime.eeScheduler();
+            ee.reset(env.rdram.data(), env.ctx);
+            ee.bindMainContextForSyscall(env.ctx, env.rdram.data());
+
+            const int id = ee.createThread(EeThreadCreateParams{0u, K_SCHED_HIGH, 0x24000u, 0x800u,
+                                                                 0u, 50, 0u});
+            t.Equals(ee.startThread(id, 0u, env.ctx, false), KE_OK, "StartThread should make the thread ready");
+            int oldPriority = 0;
+            t.Equals(ee.changePriority(id, 60, false, oldPriority), KE_OK, "ChangeThreadPriority should succeed");
+            t.Equals(ee.thread(id)->currentPriority, 60, "the ready thread should run at the new priority");
+
+            uint32_t ownedStack = 0u;
+            t.Equals(ee.terminateThread(id, ownedStack, false), KE_OK, "TerminateThread should make the thread dormant");
+            t.Equals(ee.thread(id)->currentPriority, 50,
+                     "a dormant thread should be back at its initial priority");
+            t.Equals(ee.thread(id)->initialPriority, 50, "the initial priority must not change");
+        });
+
         tc.Run("thread lifecycle, nested suspend, WAIT-SUSPEND, and wakeup count are centralized", [](TestCase &t)
         {
             TestEnv env;
@@ -725,6 +750,35 @@ void register_ps2_runtime_kernel_tests()
                      "resuming the final suspend should make the completed waiter ready");
             t.IsTrue(ee.thread(EeScheduler::kMainThreadId)->status == EeThreadStatus::Ready,
                      "the resumed waiter should re-enter its priority queue once");
+        });
+
+        tc.Run("SleepThread returns the thread id like the real kernel", [](TestCase &t)
+        {
+            TestEnv env;
+            EeScheduler &ee = env.runtime.eeScheduler();
+            ee.reset(env.rdram.data(), env.ctx);
+            ee.bindMainContextForSyscall(env.ctx, env.rdram.data());
+            GuestThread *mainThread = ee.thread(EeScheduler::kMainThreadId);
+
+            // ps2autotests kernel/ee/thread/sleep: both paths return the thread id.
+            mainThread->wakeupCount = 1u;
+            ee.sleepCurrent();
+            t.Equals(getRegS32(mainThread->context, 2), EeScheduler::kMainThreadId,
+                     "SleepThread with a pending wakeup should return the thread id");
+
+            bool slept = false;
+            try
+            {
+                ee.sleepCurrent();
+            }
+            catch (const EeDispatcherTransfer &)
+            {
+                slept = true;
+            }
+            t.IsTrue(slept, "SleepThread without a pending wakeup should block");
+            ee.wakeupThread(EeScheduler::kMainThreadId, false);
+            t.Equals(getRegS32(mainThread->context, 2), EeScheduler::kMainThreadId,
+                     "SleepThread woken by WakeupThread should return the thread id");
         });
 
         tc.Run("SetupThread keeps async callback stacks out of a top-of-RAM main stack", [](TestCase &t)
@@ -1145,6 +1199,52 @@ void register_ps2_runtime_kernel_tests()
             t.Equals(setupSp & 0xFu, 0u, "SetupThread should always return a 16-byte aligned stack pointer");
         });
 
+        tc.Run("EE thread syscalls return the thread id or status like the real kernel", [](TestCase &t)
+        {
+            // Expected values come from ps2autotests tests/kernel/ee/thread/*.expected (real hardware).
+            TestEnv env;
+            env.runtime.registerFunction(K_SCHED_HIGH, schedulerHigh);
+
+            EeThreadCreateAbi threadParam{};
+            threadParam.func = K_SCHED_HIGH;
+            threadParam.stack = 0x00018000u;
+            threadParam.stack_size = 0x1000;
+            threadParam.initial_priority = 120;
+            std::memcpy(env.rdram.data() + K_PARAM_ADDR, &threadParam, sizeof(threadParam));
+            setRegU32(env.ctx, 4, K_PARAM_ADDR);
+            CreateThread(env.rdram.data(), &env.ctx, &env.runtime);
+            const int threadId = getRegS32(env.ctx, 2);
+            t.IsTrue(threadId >= 2, "CreateThread should return a new thread id");
+
+            setRegU32(env.ctx, 4, static_cast<uint32_t>(threadId));
+            setRegU32(env.ctx, 5, K_STATUS_ADDR);
+            ReferThreadStatus(env.rdram.data(), &env.ctx, &env.runtime);
+            t.Equals(getRegS32(env.ctx, 2), THS_DORMANT, "ReferThreadStatus should return the status of a new thread");
+
+            setRegU32(env.ctx, 4, static_cast<uint32_t>(threadId));
+            setRegU32(env.ctx, 5, 0u);
+            StartThread(env.rdram.data(), &env.ctx, &env.runtime);
+            t.Equals(getRegS32(env.ctx, 2), threadId, "StartThread should return the thread id");
+
+            setRegU32(env.ctx, 4, static_cast<uint32_t>(threadId));
+            WakeupThread(env.rdram.data(), &env.ctx, &env.runtime);
+            t.Equals(getRegS32(env.ctx, 2), threadId, "WakeupThread should return the thread id");
+
+            setRegU32(env.ctx, 4, static_cast<uint32_t>(threadId));
+            setRegU32(env.ctx, 5, 0u);
+            ReferThreadStatus(env.rdram.data(), &env.ctx, &env.runtime);
+            t.Equals(getRegS32(env.ctx, 2), THS_READY,
+                     "ReferThreadStatus with a null struct should still return the status");
+
+            setRegU32(env.ctx, 4, static_cast<uint32_t>(threadId));
+            TerminateThread(env.rdram.data(), &env.ctx, &env.runtime);
+            t.Equals(getRegS32(env.ctx, 2), threadId, "TerminateThread should return the thread id");
+
+            setRegU32(env.ctx, 4, static_cast<uint32_t>(threadId));
+            DeleteThread(env.rdram.data(), &env.ctx, &env.runtime);
+            t.Equals(getRegS32(env.ctx, 2), threadId, "DeleteThread should return the thread id");
+        });
+
         tc.Run("SetupThread exposes stable main stack metadata through ReferThreadStatus", [](TestCase &t)
         {
             TestEnv env;
@@ -1171,7 +1271,7 @@ void register_ps2_runtime_kernel_tests()
             setRegU32(env.ctx, 5, K_STATUS_ADDR);
             t.IsTrue(callSyscall(0x30u, env.rdram.data(), &env.ctx, &env.runtime),
                      "ReferThreadStatus syscall should dispatch");
-            t.Equals(getRegS32(env.ctx, 2), KE_OK, "ReferThreadStatus should accept the current-thread id alias");
+            t.Equals(getRegS32(env.ctx, 2), THS_RUN, "ReferThreadStatus should accept the current-thread id alias");
 
             EeThreadStatusAbi status{};
             std::memcpy(&status, env.rdram.data() + K_STATUS_ADDR, sizeof(status));

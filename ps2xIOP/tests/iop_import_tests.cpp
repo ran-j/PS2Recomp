@@ -406,6 +406,41 @@ namespace
                       "once interrupts are back on, the higher-priority thread must run");
     }
 
+    bool testDeleteThreadOnlyDeletesDormantThreads()
+    {
+        // ps2autotests kernel/iop/thread/delete: DeleteThread fails with KE_NOT_DORMANT (-414) for the
+        // current thread and for a started thread, and succeeds once the thread is terminated.
+        IopMemory memory;
+        IopKernel kernel(memory);
+        kernel.reset();
+
+        const int worker = startTestThread(kernel, memory, 0x3000u, 0x10000u, 20u);
+        IopThread *running = kernel.beginNextReady(0u);
+        if (!expect(running != nullptr && running->id == worker, "the worker should run"))
+            return false;
+
+        const auto deleteThread = [&](int id)
+        {
+            IopCpuState call{};
+            call.gpr[4] = static_cast<uint32_t>(id);
+            return kernel.dispatchThreadImport(5u, call, 0u) ? static_cast<int32_t>(call.gpr[2]) : 1;
+        };
+        if (!expect(deleteThread(worker) == -414, "deleting the running thread must fail with KE_NOT_DORMANT") ||
+            !expect(kernel.threadCount() == 1u && kernel.inThread(), "the running thread must survive"))
+            return false;
+        kernel.endTimeslice(*running, kThreadReturnSentinel);
+
+        if (!expect(deleteThread(worker) == -414, "deleting a ready thread must fail with KE_NOT_DORMANT"))
+            return false;
+
+        IopCpuState terminate{};
+        terminate.gpr[4] = static_cast<uint32_t>(worker);
+        if (!expect(kernel.dispatchThreadImport(11u, terminate, 0u), "TerminateThread was not handled"))
+            return false;
+        return expect(deleteThread(worker) == 0, "deleting a terminated thread should succeed") &&
+               expect(kernel.threadCount() == 0u, "the deleted thread should be gone");
+    }
+
     bool testRpcServerKeepsItsThreadPriority()
     {
         // An RPC handler stands in for its server thread, so the emulator must know that thread's
@@ -524,6 +559,54 @@ namespace
                expect(executor.lastArgument == 0x45670u, "timer passed the wrong common argument") &&
                expect(executor.lastGp == 0x89AB0u, "timer callback lost the registering module GP") &&
                expect(timrman.nextEventCycle(1000u) == 300u, "timer callback return did not rearm compare");
+    }
+
+    bool testTimrmanPeriodCountsFromTheMatch()
+    {
+        // A root counter in compare-reset mode restarts at the compare match, in hardware; the
+        // interrupt handler runs later, but the next period still counts from the match.
+        IopTimrman timrman;
+        timrman.reset();
+        IopCpuState cpu{};
+        cpu.gpr[4] = 1u; // SYSCLK
+        cpu.gpr[5] = 32u;
+        cpu.gpr[6] = 1u;
+        if (!expect(timrman.dispatchImport(4u, cpu, 100u), "AllocHardTimer was not handled"))
+            return false;
+        const uint32_t timerId = cpu.gpr[2];
+        cpu = {};
+        cpu.gpr[4] = timerId;
+        cpu.gpr[5] = 100u;
+        cpu.gpr[6] = 0x12340u;
+        if (!expect(timrman.dispatchImport(20u, cpu, 100u), "SetTimerHandler was not handled"))
+            return false;
+        cpu = {};
+        cpu.gpr[4] = timerId;
+        cpu.gpr[5] = 1u;
+        cpu.gpr[7] = 1u;
+        if (!expect(timrman.dispatchImport(22u, cpu, 100u), "SetupHardTimer was not handled"))
+            return false;
+        cpu = {};
+        cpu.gpr[4] = timerId;
+        if (!expect(timrman.dispatchImport(23u, cpu, 100u), "StartHardTimer was not handled") ||
+            !expect(timrman.nextEventCycle(1000u) == 200u, "timer compare was scheduled at the wrong cycle"))
+            return false;
+
+        RecordingExecutor executor;
+        executor.callbackResult = 100u;
+        timrman.serviceDue(230u, executor); // serviced 30 cycles after the match at 200
+        if (!expect(executor.calls == 1u, "timer callback did not run") ||
+            !expect(timrman.nextEventCycle(1000u) == 300u,
+                    "the next period must count from the match, not from the late service"))
+            return false;
+        timrman.serviceDue(399u, executor); // 99 cycles late: still within one period
+        if (!expect(executor.calls == 2u, "second timer callback did not run") ||
+            !expect(timrman.nextEventCycle(1000u) == 400u, "a late service must not shift the timer"))
+            return false;
+        timrman.serviceDue(650u, executor); // a whole period late or more: restart from the service
+        return expect(executor.calls == 3u, "third timer callback did not run") &&
+               expect(timrman.nextEventCycle(1000u) == 750u,
+                      "a service more than a period late should restart the counter from now");
     }
 }
 
@@ -874,10 +957,11 @@ namespace
 int main()
 {
     if (!testLoadcoreRebootLibraryMode() || !testCdvdSpecialControl() || !testCdvdReadClock() || !testCdvdSearchFile() ||
-        !testTimrmanPeriodicCallback() || !testSio2MemoryCard() || !testSliceEndDoesNotHandTheCpuToAnEqualPriorityThread() ||
+        !testTimrmanPeriodicCallback() || !testTimrmanPeriodCountsFromTheMatch() || !testSio2MemoryCard() ||
+        !testSliceEndDoesNotHandTheCpuToAnEqualPriorityThread() ||
         !testSliceEndInsideCpuSuspendIntrResumesSameThread() || !testSpu2AutoDmaCompletesAtPlaybackRate() ||
         !testDmacmanDrivesSio2Dma() || !testSio2DualShock2() || !testSifGetOtherData() || !testUnalignedLoadPair() ||
-        !testRpcServerKeepsItsThreadPriority() || !testModuleStartArgumentsBuildArgv() ||
+        !testRpcServerKeepsItsThreadPriority() || !testDeleteThreadOnlyDeletesDormantThreads() || !testModuleStartArgumentsBuildArgv() ||
         !testPrintfAndSprintfExpandArguments() || !testLookCtypeTableClassifiesCharacters())
         return 1;
     std::cout << "ps2xIOP import tests passed\n";

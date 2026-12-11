@@ -345,6 +345,29 @@ void register_ps2_runtime_expansion_tests()
             }
         });
 
+        tc.Run("MOVZ/MOVN code keeps the destination's upper 64 bits", [](TestCase &t)
+        {
+            // The statements the code generator emits for MOVZ/MOVN rd=3, rs=4, rt=5.
+            R5900Context context;
+            R5900Context *ctx = &context;
+            const auto reset = [&](uint64_t rtValue) {
+                ctx->r[3] = _mm_set_epi64x(0x3333333333333333LL, 0x1111111111111111LL);
+                ctx->r[4] = _mm_set_epi64x(0x4444444444444444LL, 0x2222222222222222LL);
+                ctx->r[5] = _mm_set_epi64x(0, static_cast<int64_t>(rtValue));
+            };
+            const auto high = [&](int reg) { alignas(16) uint64_t v[2]; _mm_store_si128(reinterpret_cast<__m128i *>(v), ctx->r[reg]); return v[1]; };
+
+            reset(0);
+            if (GPR_U64(ctx, 5) == 0) SET_GPR_U64(ctx, 3, GPR_U64(ctx, 4));
+            t.Equals(GPR_U64(ctx, 3), 0x2222222222222222ULL, "MOVZ should move rs's low 64 bits");
+            t.Equals(high(3), 0x3333333333333333ULL, "MOVZ should keep rd's upper 64 bits");
+
+            reset(1);
+            if (GPR_U64(ctx, 5) != 0) SET_GPR_U64(ctx, 3, GPR_U64(ctx, 4));
+            t.Equals(GPR_U64(ctx, 3), 0x2222222222222222ULL, "MOVN should move rs's low 64 bits");
+            t.Equals(high(3), 0x3333333333333333ULL, "MOVN should keep rd's upper 64 bits");
+        });
+
         tc.Run("lookupFunction rejects internal resume PCs without exact registration", [](TestCase &t)
         {
             PS2Runtime runtime;
