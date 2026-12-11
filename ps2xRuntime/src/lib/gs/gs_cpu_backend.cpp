@@ -536,41 +536,28 @@ namespace
         return psm == GS_PSM_T8 || psm == GS_PSM_T8H;
     }
 
-    uint8_t lerpChannel(uint8_t c00, uint8_t c10, uint8_t c01, uint8_t c11, float fx, float fy)
+    // Blends two channels per word, held in bits 0-7 and 16-23, with a 4-bit weight. No intermediate
+    // exceeds 16 * 255, so nothing reaches the other channel, and the shift truncates like the GS.
+    uint32_t lerpChannelPairs(uint32_t c0, uint32_t c1, uint32_t weight)
     {
-        const float top = static_cast<float>(c00) + (static_cast<float>(c10) - static_cast<float>(c00)) * fx;
-        const float bottom = static_cast<float>(c01) + (static_cast<float>(c11) - static_cast<float>(c01)) * fx;
-        return clampU8(static_cast<int>(std::lround(top + (bottom - top) * fy)));
+        return (((16u - weight) * c0 + weight * c1) >> 4) & 0x00FF00FFu;
     }
 
-    // lerpChannel for all four channels at once. Only for weights in [0, 1], where every intermediate stays
-    // within the channels' range and the vector rounding (fused multiply-adds, then round half away from
-    // zero) gives what the scalar code computes.
-    uint32_t lerpTexels(uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11, float fx, float fy)
+    // The GS bilinear filter on all four channels (Sony's GS model, aap/libgpu2: LFilter1 in txm.h):
+    // across the top and the bottom row with the U weight, then down with the V weight, each step
+    // truncated. The weights are the 4 fractional bits of the 12.4 texel coordinates.
+    uint32_t filterTexels(uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11, int fu, int fv)
     {
-#if defined(__ARM_NEON)
-        auto channels = [](uint32_t texel)
-        {
-            const uint8x8_t bytes = vreinterpret_u8_u32(vdup_n_u32(texel));
-            return vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(bytes))));
-        };
-        const float32x4_t f00 = channels(c00);
-        const float32x4_t f10 = channels(c10);
-        const float32x4_t f01 = channels(c01);
-        const float32x4_t f11 = channels(c11);
-        const float32x4_t top = vfmaq_n_f32(f00, vsubq_f32(f10, f00), fx);
-        const float32x4_t bottom = vfmaq_n_f32(f01, vsubq_f32(f11, f01), fx);
-        const uint32x4_t rounded = vreinterpretq_u32_s32(vcvtaq_s32_f32(vfmaq_n_f32(top, vsubq_f32(bottom, top), fy)));
-        const uint8x8_t packed = vmovn_u16(vcombine_u16(vmovn_u32(rounded), vdup_n_u16(0)));
-        return vget_lane_u32(vreinterpret_u32_u8(packed), 0);
-#else
+        const uint32_t weightU = static_cast<uint32_t>(fu);
+        const uint32_t weightV = static_cast<uint32_t>(fv);
         uint32_t out = 0u;
-        for (uint32_t shift = 0; shift < 32u; shift += 8u)
-            out |= static_cast<uint32_t>(lerpChannel(static_cast<uint8_t>(c00 >> shift), static_cast<uint8_t>(c10 >> shift),
-                                                     static_cast<uint8_t>(c01 >> shift), static_cast<uint8_t>(c11 >> shift), fx, fy))
-                   << shift;
+        for (uint32_t shift = 0; shift < 16u; shift += 8u)
+        {
+            const uint32_t top = lerpChannelPairs((c00 >> shift) & 0x00FF00FFu, (c10 >> shift) & 0x00FF00FFu, weightU);
+            const uint32_t bottom = lerpChannelPairs((c01 >> shift) & 0x00FF00FFu, (c11 >> shift) & 0x00FF00FFu, weightU);
+            out |= lerpChannelPairs(top, bottom, weightV) << shift;
+        }
         return out;
-#endif
     }
 }
 
@@ -3109,15 +3096,20 @@ uint32_t GSCpuBackend::SampleTexture(const TextureSampler &sampler, float s, flo
 GSCpuBackend::TextureAxis GSCpuBackend::PrepareTextureAxis(float coordinate, int size, uint8_t mode, uint16_t regionMin, uint16_t regionMax, bool linear)
 {
     TextureAxis axis{};
+    const bool saturated = std::fabs(coordinate) >= kGsTexCoordOverflow;
     coordinate = saturateTexCoord(coordinate);
     if (!linear)
     {
         axis.c0 = wrapTextureCoordinate(static_cast<int>(coordinate), size, mode, regionMin, regionMax);
         return axis;
     }
-    const float sample = coordinate - 0.5f;
-    const int c0 = static_cast<int>(std::floor(sample));
-    axis.frac = sample - static_cast<float>(c0);
+    // The bilinear filter samples the 12.4 coordinate (truncated, like libgpu2's TexCoordL) moved back
+    // half a texel, but not once it has saturated; the 4 fractional bits are the filter weight.
+    int sample = static_cast<int>(coordinate * 16.0f);
+    if (!saturated)
+        sample -= 8;
+    const int c0 = sample >> 4;
+    axis.frac = sample & 0xF;
     axis.c0 = wrapTextureCoordinate(c0, size, mode, regionMin, regionMax);
     axis.c1 = wrapTextureCoordinate(c0 + 1, size, mode, regionMin, regionMax);
     return axis;
@@ -3157,43 +3149,11 @@ uint32_t GSCpuBackend::SampleTextureAxes(const TextureSampler &sampler, const Te
         return SampleTexel(sampler, u.c0, v.c0);
     }
 
-    const float fx = u.frac;
-    const float fy = v.frac;
     uint32_t quad[4];
     sampler.fetchQuad(*sampler.cache, m_vram, sampler.tbp0, sampler.tbw, static_cast<u32>(u.c0), static_cast<u32>(u.c1),
                       static_cast<u32>(v.c0), static_cast<u32>(v.c1), quad);
-    const uint32_t c00 = ConvertTexel(sampler, quad[0]);
-    const uint32_t c10 = ConvertTexel(sampler, quad[1]);
-    const uint32_t c01 = ConvertTexel(sampler, quad[2]);
-    const uint32_t c11 = ConvertTexel(sampler, quad[3]);
-    if (fx >= 0.0f && fx <= 1.0f && fy >= 0.0f && fy <= 1.0f)
-        return lerpTexels(c00, c10, c01, c11, fx, fy);
-
-    const uint8_t r = lerpChannel(static_cast<uint8_t>(c00 & 0xFFu),
-                                  static_cast<uint8_t>(c10 & 0xFFu),
-                                  static_cast<uint8_t>(c01 & 0xFFu),
-                                  static_cast<uint8_t>(c11 & 0xFFu),
-                                  fx, fy);
-    const uint8_t g = lerpChannel(static_cast<uint8_t>((c00 >> 8) & 0xFFu),
-                                  static_cast<uint8_t>((c10 >> 8) & 0xFFu),
-                                  static_cast<uint8_t>((c01 >> 8) & 0xFFu),
-                                  static_cast<uint8_t>((c11 >> 8) & 0xFFu),
-                                  fx, fy);
-    const uint8_t b = lerpChannel(static_cast<uint8_t>((c00 >> 16) & 0xFFu),
-                                  static_cast<uint8_t>((c10 >> 16) & 0xFFu),
-                                  static_cast<uint8_t>((c01 >> 16) & 0xFFu),
-                                  static_cast<uint8_t>((c11 >> 16) & 0xFFu),
-                                  fx, fy);
-    const uint8_t a = lerpChannel(static_cast<uint8_t>((c00 >> 24) & 0xFFu),
-                                  static_cast<uint8_t>((c10 >> 24) & 0xFFu),
-                                  static_cast<uint8_t>((c01 >> 24) & 0xFFu),
-                                  static_cast<uint8_t>((c11 >> 24) & 0xFFu),
-                                  fx, fy);
-
-    return static_cast<uint32_t>(r) |
-           (static_cast<uint32_t>(g) << 8) |
-           (static_cast<uint32_t>(b) << 16) |
-           (static_cast<uint32_t>(a) << 24);
+    return filterTexels(ConvertTexel(sampler, quad[0]), ConvertTexel(sampler, quad[1]),
+                        ConvertTexel(sampler, quad[2]), ConvertTexel(sampler, quad[3]), u.frac, v.frac);
 }
 
 void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch, const RasterContext &raster)
