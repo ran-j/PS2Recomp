@@ -60,6 +60,60 @@ namespace
         std::memcpy(rdram + addr, &value, sizeof(value));
     }
 
+    uint32_t readU32(const uint8_t *rdram, uint32_t addr)
+    {
+        uint32_t value = 0u;
+        std::memcpy(&value, rdram + addr, sizeof(value));
+        return value;
+    }
+
+    void writeU32(uint8_t *rdram, uint32_t addr, uint32_t value)
+    {
+        std::memcpy(rdram + addr, &value, sizeof(value));
+    }
+
+    // Game-side DMA-tag close: pad to a qword, then one whole-word addu of ((cur - tag) >> 4) - 1.
+    void closeOpenDmaTagLikeGame(uint8_t *rdram, uint32_t stateAddr)
+    {
+        uint32_t currentAddr = readU32(rdram, stateAddr);
+        while ((currentAddr & 0xCu) != 0u)
+        {
+            writeU32(rdram, currentAddr, 0u);
+            currentAddr += 4u;
+        }
+
+        const uint32_t tagAddr = readU32(rdram, stateAddr + 8u);
+        if (tagAddr != 0u)
+        {
+            const int32_t qwcAdd = (static_cast<int32_t>(currentAddr - tagAddr) >> 4) - 1;
+            const uint32_t word0 = static_cast<uint32_t>(static_cast<int32_t>(readU32(rdram, tagAddr)) + qwcAdd);
+            writeU32(rdram, tagAddr, word0);
+        }
+
+        writeU32(rdram, stateAddr + 8u, 0u);
+        writeU32(rdram, stateAddr, currentAddr);
+    }
+
+    // Open CNT at base, GIF tag at base+0x10, cur at base+0x20. gifPtrOffset is pk+20 (VIF) or pk+12 (GIF).
+    void plantOpenCntPacket(uint8_t *rdram,
+                            uint32_t stateAddr,
+                            uint32_t baseAddr,
+                            uint32_t gifPtrOffset,
+                            uint32_t word0 = 0x10000000u)
+    {
+        std::memset(rdram + stateAddr, 0, 32u);
+        std::memset(rdram + baseAddr, 0, 0x80u);
+        const uint32_t currentAddr = baseAddr + 0x20u;
+        const uint32_t gifPtr = baseAddr + 0x10u;
+        writeU32(rdram, stateAddr + 0u, currentAddr);
+        writeU32(rdram, stateAddr + 4u, baseAddr);
+        writeU32(rdram, stateAddr + 8u, baseAddr);
+        writeU32(rdram, stateAddr + gifPtrOffset, gifPtr);
+        writeU32(rdram, baseAddr, word0);
+        writeU64(rdram, baseAddr + 0x10u, 0x1000000000008000ull);
+        writeU64(rdram, baseAddr + 0x18u, 0xEull);
+    }
+
     uint64_t makeGifTag(uint16_t nloop, uint8_t flg, uint8_t nreg, bool eop);
 
     uint64_t makeBitbltbuf(uint32_t dbp, uint32_t dbw, uint32_t dpsm)
@@ -188,6 +242,17 @@ void register_ps2_memory_tests()
 {
     MiniTest::Case("PS2Memory", [](TestCase &tc)
     {
+        tc.Run("all four VU memories take the special-address path", [](TestCase &t)
+        {
+            t.IsTrue(PS2Runtime::isSpecialAddress(0x11000000u), "VU0 code memory must not be treated as RAM");
+            t.IsTrue(PS2Runtime::isSpecialAddress(0x11000FF0u), "end of VU0 code memory must not be treated as RAM");
+            t.IsTrue(PS2Runtime::isSpecialAddress(0x11004000u), "VU0 data memory must not be treated as RAM");
+            t.IsTrue(PS2Runtime::isSpecialAddress(0x11008000u), "VU1 code memory must not be treated as RAM");
+            t.IsTrue(PS2Runtime::isSpecialAddress(0x1100C000u), "VU1 data memory must not be treated as RAM");
+            t.IsTrue(PS2Runtime::isSpecialAddress(0x1100FFF0u), "end of VU1 data memory must not be treated as RAM");
+            t.IsFalse(PS2Runtime::isSpecialAddress(0x01000000u), "main RAM at 16 MB is ordinary RAM");
+        });
+
         tc.Run("uncached aliases map to same RDRAM bytes", [](TestCase &t)
         {
             PS2Memory mem;
@@ -437,6 +502,94 @@ void register_ps2_memory_tests()
                 }
             }
             t.IsTrue(matches, "MPG num=0 should copy 2048 bytes into VU1 code memory");
+        });
+
+        tc.Run("VIF0 MPG masks and wraps micro memory addresses", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            std::memset(mem.getVU0Code(), 0xCD, PS2_VU0_CODE_SIZE);
+            std::vector<uint8_t> packet;
+            appendU32(packet, makeVifCmd(0x4Au, 2u, 0x01FFu));
+            for (uint32_t i = 0; i < 16u; ++i)
+                packet.push_back(static_cast<uint8_t>(0x10u + i));
+
+            mem.processVIF0Data(packet.data(), static_cast<uint32_t>(packet.size()));
+
+            const uint8_t *code = mem.getVU0Code();
+            bool tailMatches = true;
+            bool wrappedStartMatches = true;
+            for (uint32_t i = 0; i < 8u; ++i)
+            {
+                tailMatches &= code[PS2_VU0_CODE_SIZE - 8u + i] == static_cast<uint8_t>(0x10u + i);
+                wrappedStartMatches &= code[i] == static_cast<uint8_t>(0x18u + i);
+            }
+            t.IsTrue(tailMatches, "MPG should write through the end of VU0 micro memory");
+            t.IsTrue(wrappedStartMatches, "MPG payload should wrap to the start of VU0 micro memory");
+
+            packet.clear();
+            appendU32(packet, makeVifCmd(0x4Au, 1u, 0x0200u));
+            for (uint32_t i = 0; i < 8u; ++i)
+                packet.push_back(static_cast<uint8_t>(0x80u + i));
+            mem.processVIF0Data(packet.data(), static_cast<uint32_t>(packet.size()));
+
+            bool maskedStartMatches = true;
+            for (uint32_t i = 0; i < 8u; ++i)
+                maskedStartMatches &= code[i] == static_cast<uint8_t>(0x80u + i);
+            t.IsTrue(maskedStartMatches, "MPG immediate 0x200 should wrap to VU0 micro address zero");
+
+            std::memset(mem.getVU0Code(), 0xCD, PS2_VU0_CODE_SIZE);
+            packet.clear();
+            appendU32(packet, makeVifCmd(0x4Au, 2u, 0x01FFu));
+            packet.resize(packet.size() + 8u, 0x55u);
+            mem.processVIF0Data(packet.data(), static_cast<uint32_t>(packet.size()));
+            t.Equals(static_cast<uint32_t>(code[PS2_VU0_CODE_SIZE - 1u]), 0xCDu,
+                     "truncated MPG payload should not partially modify VU0 micro memory");
+        });
+
+        tc.Run("VIF1 MPG masks and wraps micro memory addresses", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            std::memset(mem.getVU1Code(), 0xCD, PS2_VU1_CODE_SIZE);
+            std::vector<uint8_t> packet;
+            appendU32(packet, makeVifCmd(0x4Au, 2u, 0x07FFu));
+            for (uint32_t i = 0; i < 16u; ++i)
+                packet.push_back(static_cast<uint8_t>(0x10u + i));
+
+            mem.processVIF1Data(packet.data(), static_cast<uint32_t>(packet.size()));
+
+            const uint8_t *code = mem.getVU1Code();
+            bool tailMatches = true;
+            bool wrappedStartMatches = true;
+            for (uint32_t i = 0; i < 8u; ++i)
+            {
+                tailMatches &= code[PS2_VU1_CODE_SIZE - 8u + i] == static_cast<uint8_t>(0x10u + i);
+                wrappedStartMatches &= code[i] == static_cast<uint8_t>(0x18u + i);
+            }
+            t.IsTrue(tailMatches, "MPG should write through the end of VU1 micro memory");
+            t.IsTrue(wrappedStartMatches, "MPG payload should wrap to the start of VU1 micro memory");
+
+            packet.clear();
+            appendU32(packet, makeVifCmd(0x4Au, 1u, 0x0800u));
+            for (uint32_t i = 0; i < 8u; ++i)
+                packet.push_back(static_cast<uint8_t>(0x80u + i));
+            mem.processVIF1Data(packet.data(), static_cast<uint32_t>(packet.size()));
+
+            bool maskedStartMatches = true;
+            for (uint32_t i = 0; i < 8u; ++i)
+                maskedStartMatches &= code[i] == static_cast<uint8_t>(0x80u + i);
+            t.IsTrue(maskedStartMatches, "MPG immediate 0x800 should wrap to VU1 micro address zero");
+
+            std::memset(mem.getVU1Code(), 0xCD, PS2_VU1_CODE_SIZE);
+            packet.clear();
+            appendU32(packet, makeVifCmd(0x4Au, 2u, 0x07FFu));
+            packet.resize(packet.size() + 8u, 0x55u);
+            mem.processVIF1Data(packet.data(), static_cast<uint32_t>(packet.size()));
+            t.Equals(static_cast<uint32_t>(code[PS2_VU1_CODE_SIZE - 1u]), 0xCDu,
+                     "truncated MPG payload should not partially modify VU1 micro memory");
         });
 
         tc.Run("VIF UNPACK num zero uploads 256 vectors", [](TestCase &t)
@@ -1171,6 +1324,114 @@ void register_ps2_memory_tests()
                 }
             }
             t.IsTrue(contentOk, "scratchpad alias chain payload should match scratchpad bytes");
+        });
+
+        tc.Run("GIF DMA chain REF tag with ADDR bit 31 reads the scratchpad", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            constexpr uint32_t kGifCh = 0x1000A000u;
+            constexpr uint32_t kChain = 0x00020000u;
+            uint8_t *rdram = mem.getRDRAM();
+            uint8_t *scratch = mem.getScratchpad();
+
+            // REF qwc=1 with ADDR = SPR | 0x100 (bit 31 of the tag's ADDR field), then END.
+            const uint64_t refTag = makeDmaTag(1u, 3u, 0u, false) | (static_cast<uint64_t>(0x80000100u) << 32);
+            writeDmaTag(rdram, kChain, refTag);
+            writeDmaTag(rdram, kChain + 0x10u, makeDmaTag(0u, 7u, 0u, false));
+            for (uint32_t i = 0; i < 16u; ++i)
+            {
+                scratch[0x100u + i] = static_cast<uint8_t>(0x50u + i);
+                rdram[0x100u + i] = 0xEEu; // what a masked ADDR would read instead
+            }
+
+            std::vector<uint8_t> captured;
+            mem.setGifPacketCallback([&](const uint8_t *data, uint32_t sizeBytes)
+            {
+                captured.insert(captured.end(), data, data + sizeBytes);
+            });
+
+            t.IsTrue(mem.writeIORegister(kGifCh + 0x30u, kChain), "write TADR should succeed");
+            t.IsTrue(mem.writeIORegister(kGifCh + 0x00u, 0x104u), "write CHCR STR|CHAIN should succeed");
+            mem.processPendingTransfers();
+
+            t.Equals(captured.size(), static_cast<size_t>(16u), "REF payload should be one qword");
+            bool contentOk = captured.size() == 16u;
+            for (uint32_t i = 0; contentOk && i < 16u; ++i)
+                contentOk = captured[i] == static_cast<uint8_t>(0x50u + i);
+            t.IsTrue(contentOk, "REF payload should come from the scratchpad, not RDRAM");
+        });
+
+        tc.Run("GIF DMA chain started from a TADR with bit 31 walks the scratchpad", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            constexpr uint32_t kGifCh = 0x1000A000u;
+            uint8_t *scratch = mem.getScratchpad();
+            uint8_t *rdram = mem.getRDRAM();
+
+            // CNT qwc=1 at SPR 0x200, then END at SPR 0x220.
+            writeDmaTag(scratch, 0x200u, makeDmaTag(1u, 1u, 0u, false));
+            for (uint32_t i = 0; i < 16u; ++i)
+            {
+                scratch[0x210u + i] = static_cast<uint8_t>(0x70u + i);
+            }
+            writeDmaTag(scratch, 0x220u, makeDmaTag(0u, 7u, 0u, false));
+            std::memset(rdram + 0x200u, 0, 0x40u);
+
+            std::vector<uint8_t> captured;
+            mem.setGifPacketCallback([&](const uint8_t *data, uint32_t sizeBytes)
+            {
+                captured.insert(captured.end(), data, data + sizeBytes);
+            });
+
+            t.IsTrue(mem.writeIORegister(kGifCh + 0x30u, 0x80000200u), "write TADR SPR|0x200 should succeed");
+            t.IsTrue(mem.writeIORegister(kGifCh + 0x00u, 0x104u), "write CHCR STR|CHAIN should succeed");
+            mem.processPendingTransfers();
+
+            t.Equals(captured.size(), static_cast<size_t>(16u), "CNT payload should be one qword");
+            bool contentOk = captured.size() == 16u;
+            for (uint32_t i = 0; contentOk && i < 16u; ++i)
+                contentOk = captured[i] == static_cast<uint8_t>(0x70u + i);
+            t.IsTrue(contentOk, "chain should be read from the scratchpad");
+            t.IsTrue((mem.readIORegister(kGifCh + 0x30u) & 0x80000000u) != 0u, "TADR should keep the scratchpad form");
+        });
+
+        tc.Run("GIF DMA chain with more than 4096 tags is delivered whole", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            constexpr uint32_t kGifCh = 0x1000A000u;
+            constexpr uint32_t kChain = 0x00100000u;
+            constexpr uint32_t kTags = 5000u;
+            uint8_t *rdram = mem.getRDRAM();
+
+            for (uint32_t i = 0; i < kTags; ++i)
+            {
+                const uint32_t at = kChain + i * 32u;
+                writeDmaTag(rdram, at, makeDmaTag(1u, 1u, 0u, false)); // CNT qwc=1
+                std::memcpy(rdram + at + 16u, &i, sizeof(i));
+            }
+            writeDmaTag(rdram, kChain + kTags * 32u, makeDmaTag(0u, 7u, 0u, false));
+
+            std::vector<uint8_t> captured;
+            mem.setGifPacketCallback([&](const uint8_t *data, uint32_t sizeBytes)
+            {
+                captured.insert(captured.end(), data, data + sizeBytes);
+            });
+
+            t.IsTrue(mem.writeIORegister(kGifCh + 0x30u, kChain), "write TADR should succeed");
+            t.IsTrue(mem.writeIORegister(kGifCh + 0x00u, 0x104u), "write CHCR STR|CHAIN should succeed");
+            mem.processPendingTransfers();
+
+            t.Equals(captured.size(), static_cast<size_t>(kTags * 16u), "every tag's payload should be delivered");
+            uint32_t last = 0;
+            if (captured.size() == kTags * 16u)
+                std::memcpy(&last, captured.data() + (kTags - 1u) * 16u, sizeof(last));
+            t.Equals(last, kTags - 1u, "the last payload should be the last tag's");
         });
 
         tc.Run("GIF DMA chain follows SPR-flagged tag and data addresses into scratchpad", [](TestCase &t)
@@ -2213,7 +2474,7 @@ void register_ps2_memory_tests()
                      "tag high-half VIFcodes must stay hidden when CHCR.TTE is clear");
         });
 
-        tc.Run("VIF1 packet builders keep chain qwc live before terminate", [](TestCase &t)
+        tc.Run("VIF1 packet builders store chain qwc on terminate", [](TestCase &t)
         {
             PS2Memory mem;
             t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
@@ -2256,7 +2517,15 @@ void register_ps2_memory_tests()
 
             uint32_t dmaTagWord = 0u;
             std::memcpy(&dmaTagWord, rdram + kBaseAddr, sizeof(dmaTagWord));
-            t.Equals(dmaTagWord & 0xFFFFu, 1u, "live packet head qwc should reflect one qword before terminate");
+            t.Equals(dmaTagWord & 0xFFFFu, 0u, "open CNT qwc stays 0 until terminate");
+
+            std::memset(&ctx, 0, sizeof(ctx));
+            setRegU32(ctx, 4, kStateAddr);
+            ps2_stubs::sceVif1PkTerminate(rdram, &ctx, nullptr);
+
+            std::memcpy(&dmaTagWord, rdram + kBaseAddr, sizeof(dmaTagWord));
+            t.Equals(dmaTagWord & 0xFFFFu, 1u, "terminate addu stores one qword of DIRECT payload");
+            t.Equals(dmaTagWord & 0xFFFF0000u, 0x10000000u, "terminate addu keeps the CNT id");
 
             std::vector<std::vector<uint8_t>> captured;
             mem.setGifPacketCallback([&](const uint8_t *data, uint32_t sizeBytes)
@@ -2271,18 +2540,181 @@ void register_ps2_memory_tests()
             mem.processPendingTransfers();
 
             t.Equals(captured.size(), static_cast<size_t>(1u), "live VIF1 packet should emit one GIF packet");
-            t.Equals(captured[0].size(), static_cast<size_t>(16u), "live VIF1 packet should emit one qword");
-
-            bool payloadOk = true;
-            for (uint32_t i = 0; i < 16u; ++i)
+            if (!captured.empty())
             {
-                if (captured[0][i] != static_cast<uint8_t>(0x30u + i))
+                t.Equals(captured[0].size(), static_cast<size_t>(16u), "live VIF1 packet should emit one qword");
+
+                bool payloadOk = true;
+                for (uint32_t i = 0; i < 16u; ++i)
                 {
-                    payloadOk = false;
-                    break;
+                    if (captured[0][i] != static_cast<uint8_t>(0x30u + i))
+                    {
+                        payloadOk = false;
+                        break;
+                    }
                 }
+                t.IsTrue(payloadOk, "live VIF1 packet payload should reach the GIF callback");
             }
-            t.IsTrue(payloadOk, "live VIF1 packet payload should reach the GIF callback");
+        });
+
+        tc.Run("stub AddGsAD plus a game-side ADD close stores qwc once", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            uint8_t *rdram = mem.getRDRAM();
+
+            constexpr uint32_t kVifState = 0x00028000u;
+            constexpr uint32_t kVifBase = 0x00028100u;
+            plantOpenCntPacket(rdram, kVifState, kVifBase, 20u);
+
+            R5900Context ctx{};
+            setRegU32(ctx, 4, kVifState);
+            setRegU32(ctx, 5, 0x3Fu);
+            ps2_stubs::sceVif1PkAddGsAD(rdram, &ctx, nullptr);
+            t.Equals(readU32(rdram, kVifBase), 0x10000000u, "VIF AddGsAD must not write the DMA tag");
+
+            std::memset(&ctx, 0, sizeof(ctx));
+            setRegU32(ctx, 4, kVifState);
+            ps2_stubs::sceVif1PkCloseGifTag(rdram, &ctx, nullptr);
+            t.Equals(readU32(rdram, kVifBase), 0x10000000u, "VIF CloseGifTag must not write the DMA tag");
+
+            closeOpenDmaTagLikeGame(rdram, kVifState);
+            t.Equals(readU32(rdram, kVifBase), 0x10000002u, "game ADD after one VIF A+D stores qwc 2");
+            t.Equals(readU32(rdram, kVifBase + 0x10u), 0x00008001u, "VIF giftag nloop is 1");
+            t.Equals(readU32(rdram, kVifBase + 0x14u), 0x10000000u, "VIF giftag keeps nreg and EOP");
+
+            constexpr uint32_t kGifState = 0x00028200u;
+            constexpr uint32_t kGifBase = 0x00028300u;
+            plantOpenCntPacket(rdram, kGifState, kGifBase, 12u);
+            for (uint32_t i = 0u; i < 4u; ++i)
+            {
+                std::memset(&ctx, 0, sizeof(ctx));
+                setRegU32(ctx, 4, kGifState);
+                setRegU32(ctx, 5, 0x3Fu);
+                ps2_stubs::sceGifPkAddGsAD(rdram, &ctx, nullptr);
+            }
+            t.Equals(readU32(rdram, kGifBase), 0x10000000u, "GIF AddGsAD must not write the DMA tag");
+
+            std::memset(&ctx, 0, sizeof(ctx));
+            setRegU32(ctx, 4, kGifState);
+            ps2_stubs::sceGifPkCloseGifTag(rdram, &ctx, nullptr);
+            t.Equals(readU32(rdram, kGifBase), 0x10000000u, "GIF CloseGifTag must not write the DMA tag");
+
+            closeOpenDmaTagLikeGame(rdram, kGifState);
+            t.Equals(readU32(rdram, kGifBase), 0x10000005u, "game ADD after four GIF A+D stores qwc 5");
+            t.Equals(readU32(rdram, kGifBase + 0x10u), 0x00008004u, "GIF giftag nloop is 4");
+            t.Equals(readU32(rdram, kGifBase + 0x14u), 0x10000000u, "GIF giftag keeps nreg and EOP");
+
+            constexpr uint32_t kTermState = 0x00028400u;
+            constexpr uint32_t kTermBase = 0x00028500u;
+            plantOpenCntPacket(rdram, kTermState, kTermBase, 20u);
+
+            std::memset(&ctx, 0, sizeof(ctx));
+            setRegU32(ctx, 4, kTermState);
+            setRegU32(ctx, 5, 0x3Fu);
+            ps2_stubs::sceVif1PkAddGsAD(rdram, &ctx, nullptr);
+            std::memset(&ctx, 0, sizeof(ctx));
+            setRegU32(ctx, 4, kTermState);
+            ps2_stubs::sceVif1PkCloseGifTag(rdram, &ctx, nullptr);
+            t.Equals(readU32(rdram, kTermBase), 0x10000000u, "stubs leave qwc 0 for the stubbed terminate");
+
+            std::memset(&ctx, 0, sizeof(ctx));
+            setRegU32(ctx, 4, kTermState);
+            ps2_stubs::sceVif1PkTerminate(rdram, &ctx, nullptr);
+            t.Equals(readU32(rdram, kTermBase), 0x10000002u, "stub terminate stores qwc 2 once");
+            t.Equals(::getRegU32(&ctx, 2), kTermBase + 0x30u, "stub terminate returns cur");
+            t.Equals(readU32(rdram, kTermState + 8u), 0u, "stub terminate clears the open-tag pointer");
+
+            std::memset(&ctx, 0, sizeof(ctx));
+            setRegU32(ctx, 4, kTermState);
+            ps2_stubs::sceVif1PkTerminate(rdram, &ctx, nullptr);
+            t.Equals(readU32(rdram, kTermBase), 0x10000002u, "a second terminate does not add again");
+        });
+
+        tc.Run("VIF1 Cnt closed before data keeps qwc at zero", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            uint8_t *rdram = mem.getRDRAM();
+
+            constexpr uint32_t kStateAddr = 0x00028600u;
+            constexpr uint32_t kBaseAddr = 0x00028700u;
+            std::memset(rdram + kStateAddr, 0, 0x200u);
+
+            R5900Context ctx{};
+            setRegU32(ctx, 4, kStateAddr);
+            setRegU32(ctx, 5, kBaseAddr);
+            ps2_stubs::sceVif1PkInit(rdram, &ctx, nullptr);
+
+            std::memset(&ctx, 0, sizeof(ctx));
+            setRegU32(ctx, 4, kStateAddr);
+            setRegU32(ctx, 5, 0u);
+            ps2_stubs::sceVif1PkCnt(rdram, &ctx, nullptr);
+
+            t.Equals(readU32(rdram, kStateAddr), kBaseAddr + 8u, "VIF Cnt leaves cur 8 bytes past the tag");
+            t.Equals(readU32(rdram, kStateAddr + 8u), kBaseAddr, "VIF Cnt points pk+8 at the tag");
+            t.Equals(readU32(rdram, kBaseAddr), 0x10000000u, "VIF Cnt opens CNT with qwc 0");
+
+            std::memset(&ctx, 0, sizeof(ctx));
+            setRegU32(ctx, 4, kStateAddr);
+            ps2_stubs::sceVif1PkTerminate(rdram, &ctx, nullptr);
+
+            t.Equals(readU32(rdram, kBaseAddr), 0x10000000u,
+                     "pad to the next qword makes the addu 0, not a wrap to 0x0FFFFFFF");
+            t.Equals(::getRegU32(&ctx, 2), kBaseAddr + 16u, "terminate returns the padded cur");
+            t.Equals(readU32(rdram, kStateAddr + 8u), 0u, "terminate clears pk+8");
+
+            std::memset(&ctx, 0, sizeof(ctx));
+            setRegU32(ctx, 4, kStateAddr);
+            ps2_stubs::sceVif1PkTerminate(rdram, &ctx, nullptr);
+            t.Equals(readU32(rdram, kBaseAddr), 0x10000000u, "a second terminate leaves the closed tag");
+        });
+
+        tc.Run("terminate addu wraps an empty open tag to 0x0FFFFFFF", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            uint8_t *rdram = mem.getRDRAM();
+
+            constexpr uint32_t kStateAddr = 0x00028800u;
+            constexpr uint32_t kBaseAddr = 0x00028900u;
+            std::memset(rdram + kStateAddr, 0, 32u);
+            std::memset(rdram + kBaseAddr, 0, 16u);
+            writeU32(rdram, kStateAddr, kBaseAddr);
+            writeU32(rdram, kStateAddr + 4u, kBaseAddr);
+            writeU32(rdram, kStateAddr + 8u, kBaseAddr);
+            writeU32(rdram, kBaseAddr, 0x10000000u);
+
+            R5900Context ctx{};
+            setRegU32(ctx, 4, kStateAddr);
+            ps2_stubs::sceVif1PkTerminate(rdram, &ctx, nullptr);
+
+            t.Equals(readU32(rdram, kBaseAddr), 0x0FFFFFFFu,
+                     "cur still on the tag addu's -1 through the whole word");
+            t.Equals(readU32(rdram, kStateAddr + 8u), 0u, "the wrap close still clears pk+8");
+
+            std::memset(&ctx, 0, sizeof(ctx));
+            setRegU32(ctx, 4, kStateAddr);
+            ps2_stubs::sceVif1PkTerminate(rdram, &ctx, nullptr);
+            t.Equals(readU32(rdram, kBaseAddr), 0x0FFFFFFFu, "a second terminate does not add again");
+        });
+
+        tc.Run("terminate addu adds to a preloaded qwc", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            uint8_t *rdram = mem.getRDRAM();
+
+            constexpr uint32_t kStateAddr = 0x00028A00u;
+            constexpr uint32_t kBaseAddr = 0x00028B00u;
+            plantOpenCntPacket(rdram, kStateAddr, kBaseAddr, 20u, 0x10000003u);
+
+            R5900Context ctx{};
+            setRegU32(ctx, 4, kStateAddr);
+            ps2_stubs::sceVif1PkTerminate(rdram, &ctx, nullptr);
+
+            t.Equals(readU32(rdram, kBaseAddr), 0x10000004u,
+                     "one qword past the tag adds 1 to the preloaded low half");
         });
 
         tc.Run("VIF1 DMA chain latches terminal tag bits in CHCR", [](TestCase &t)

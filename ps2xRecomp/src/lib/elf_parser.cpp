@@ -2419,6 +2419,7 @@ namespace ps2recomp
         int count = 0;
         int skippedNonExecutable = 0;
         int skippedInvalidRange = 0;
+        int skippedUnaligned = 0;
         std::unordered_set<uint32_t> mapStarts;
         while (std::getline(file, line))
         {
@@ -2440,6 +2441,14 @@ namespace ps2recomp
             {
                 uint32_t start = std::stoul(startStr, nullptr, 0);
                 uint32_t end = std::stoul(endStr, nullptr, 0);
+
+                // EE instructions are 4-byte aligned, so an odd start (Ghidra decoding data or
+                // MIPS16 by mistake) cannot be a function and would only fail later in the function table.
+                if ((start & 3u) != 0u)
+                {
+                    ++skippedUnaligned;
+                    continue;
+                }
 
                 const Section *section = FindFunctionSectionByAddress(m_sections, start);
                 if (!section)
@@ -2495,6 +2504,13 @@ namespace ps2recomp
                     m_reporter->warning("ghidra-map", "Ignored " + std::to_string(skippedInvalidRange) + " Ghidra function(s) with invalid ranges after section clamping.");
                 }
             }
+            if (skippedUnaligned > 0)
+            {
+                if (m_reporter)
+                {
+                    m_reporter->warning("ghidra-map", "Ignored " + std::to_string(skippedUnaligned) + " Ghidra function(s) whose start address is not 4-byte aligned.");
+                }
+            }
 
             m_extraFunctions.erase(
                 std::remove_if(m_extraFunctions.begin(), m_extraFunctions.end(),
@@ -2543,11 +2559,11 @@ namespace ps2recomp
             return true;
         }
 
-        if (skippedNonExecutable > 0 || skippedInvalidRange > 0)
+        if (skippedNonExecutable > 0 || skippedInvalidRange > 0 || skippedUnaligned > 0)
         {
             if (m_reporter)
             {
-                m_reporter->warning("ghidra-map", "Loaded 0 functions from Ghidra map after filtering (" + std::to_string(skippedNonExecutable) + " non-executable, " + std::to_string(skippedInvalidRange) + " invalid range).");
+                m_reporter->warning("ghidra-map", "Loaded 0 functions from Ghidra map after filtering (" + std::to_string(skippedNonExecutable) + " non-executable, " + std::to_string(skippedInvalidRange) + " invalid range, " + std::to_string(skippedUnaligned) + " unaligned).");
             }
         }
 
