@@ -1042,6 +1042,19 @@ inline __m128i ps2_qfsrv(__m128i rs, __m128i rt, uint32_t sa)
 #define PS2_PEXEW(rs) _mm_shuffle_epi32(rs, _MM_SHUFFLE(2, 3, 0, 1))
 #define PS2_PROT3W(rs) _mm_shuffle_epi32(rs, _MM_SHUFFLE(0, 3, 2, 1))
 
+// VU R register (VRNEXT/VRGET/VRINIT/VRXOR): a 23-bit LFSR kept in the mantissa of a float in [1, 2).
+// Puts 23 bits into R's format: exponent of 1.0 plus the low 23 bits.
+inline uint32_t ps2_vu_r_value(uint32_t bits)
+{
+    return 0x3F800000u | (bits & 0x007FFFFFu);
+}
+
+// One LFSR step, as VRNEXT does it: shift left, the new bit 0 is bit 4 XOR bit 22.
+inline uint32_t ps2_vu_r_next(uint32_t r)
+{
+    return ps2_vu_r_value((r << 1) | (((r >> 4) ^ (r >> 22)) & 1u));
+}
+
 // Additional VU0 operations
 #define PS2_VSQRT(x) sqrtf(x)
 #define PS2_VRSQRT(x) (1.0f / sqrtf(x))
