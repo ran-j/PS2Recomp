@@ -2193,6 +2193,82 @@ void register_ps2_memory_tests()
             t.IsTrue(ct32Ok, "all CT32 pixels should survive a preceding paletted upload in the same GIF DMA chain");
         });
 
+        tc.Run("GIF DMA mode0 transfer wrapping past RDRAM end stays one GIF stream", [](TestCase &t)
+        {
+            // Dark Cloud 2 sizes a PSMT4HH upload 8x too big, so the DMA runs off the top of RDRAM. The
+            // excess is image data the GS drops after TRXREG is full; the GIF tag after it must still parse.
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            GS gs;
+            gs.init(mem.getGSVRAM(), static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &mem.gs());
+            mem.setGifPacketCallback([&](const uint8_t *data, uint32_t sizeBytes)
+                                     { gs.processGIFPacket(data, sizeBytes); });
+
+            constexpr uint32_t kGifCh = 0x1000A000u;
+            constexpr uint32_t kSrc = PS2_RAM_SIZE - 256u;
+            constexpr uint32_t kOversizedQwc = 64u; // a 16x16 PSMT4HH image is 8 qwords
+            constexpr uint32_t kCt32Qwc = 64u;      // a 16x16 CT32 image
+            uint8_t *rdram = mem.getRDRAM();
+
+            auto writeUploadPacket = [&](uint32_t addr, uint32_t dbp, uint32_t dpsm, uint32_t imageQwc) -> uint32_t
+            {
+                writeU64(rdram, addr + 0u, makeGifTag(4u, GIF_FMT_PACKED, 1u, false));
+                writeU64(rdram, addr + 8u, 0x0Eull);
+                addr += 16u;
+                addr = writeGifAd(rdram, addr, makeBitbltbuf(dbp, 1u, dpsm), GS_REG_BITBLTBUF);
+                addr = writeGifAd(rdram, addr, 0ull, GS_REG_TRXPOS);
+                addr = writeGifAd(rdram, addr, (16ull << 0) | (16ull << 32), GS_REG_TRXREG);
+                addr = writeGifAd(rdram, addr, 0ull, GS_REG_TRXDIR);
+                writeU64(rdram, addr + 0u, makeGifTag(static_cast<uint16_t>(imageQwc), GIF_FMT_IMAGE, 0u, false));
+                writeU64(rdram, addr + 8u, 0ull);
+                return addr + 16u;
+            };
+
+            const uint32_t t4Data = writeUploadPacket(kSrc, 0u, GS_PSM_T4HH, kOversizedQwc);
+            for (uint32_t i = 0; i < 128u; ++i)
+                rdram[t4Data + i] = static_cast<uint8_t>(i * 7u + 3u);
+            // The rest of the oversized image, past the real texels and across the wrap, is garbage.
+            std::memset(rdram + t4Data + 128u, 0xFF, PS2_RAM_SIZE - (t4Data + 128u));
+            const uint32_t wrappedBytes = kOversizedQwc * 16u - (PS2_RAM_SIZE - t4Data);
+            std::memset(rdram, 0xFF, wrappedBytes);
+
+            const uint32_t ct32Data = writeUploadPacket(wrappedBytes, 32u, GS_PSM_CT32, kCt32Qwc);
+            for (uint32_t i = 0; i < kCt32Qwc * 16u; ++i)
+                rdram[ct32Data + i] = static_cast<uint8_t>(i * 13u + 1u);
+
+            const uint32_t totalQwc = 6u + kOversizedQwc + 6u + kCt32Qwc;
+            t.IsTrue(mem.writeIORegister(kGifCh + 0x10u, kSrc), "write MADR should succeed");
+            t.IsTrue(mem.writeIORegister(kGifCh + 0x20u, totalQwc), "write QWC should succeed");
+            t.IsTrue(mem.writeIORegister(kGifCh + 0x00u, 0x101u), "write CHCR STR should succeed");
+            mem.processPendingTransfers();
+
+            bool t4Ok = true;
+            bool ct32Ok = true;
+            for (uint32_t y = 0; y < 16u; ++y)
+            {
+                for (uint32_t x = 0; x < 16u; ++x)
+                {
+                    const uint32_t pixel = y * 16u + x;
+                    const uint8_t packed = rdram[t4Data + pixel / 2u];
+                    const uint32_t expectedIndex = (pixel & 1u) != 0u ? (packed >> 4u) : (packed & 0x0Fu);
+                    uint32_t t4Word = 0u;
+                    std::memcpy(&t4Word, mem.getGSVRAM() + GSPSMCT32::addrPSMCT32(0u, 1u, x, y), sizeof(t4Word));
+                    if ((t4Word >> 28u) != expectedIndex)
+                        t4Ok = false;
+
+                    uint32_t actualColor = 0u;
+                    uint32_t expectedColor = 0u;
+                    std::memcpy(&actualColor, mem.getGSVRAM() + GSPSMCT32::addrPSMCT32(32u, 1u, x, y), sizeof(actualColor));
+                    std::memcpy(&expectedColor, rdram + ct32Data + pixel * 4u, sizeof(expectedColor));
+                    if (actualColor != expectedColor)
+                        ct32Ok = false;
+                }
+            }
+            t.IsTrue(t4Ok, "the PSMT4HH texels of the oversized upload should land in bits 28-31");
+            t.IsTrue(ct32Ok, "the CT32 upload after the wrapped excess should be parsed as its own GIF tags");
+        });
+
         tc.Run("GIF DMA chain uploads CT24 column strips from per-macroblock REF tags", [](TestCase &t)
         {
             // Movie players upload a frame as 16-pixel-wide CT24 strips: one setup CNT that ends in the IMAGE

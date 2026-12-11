@@ -2067,6 +2067,9 @@ void PS2Memory::processPendingTransfers()
             }
             if (p.fromScratchpad)
             {
+                // A transfer that runs past the end of memory wraps, but stays one GIF stream: split
+                // into separate packets, the part after the wrap would be parsed as a new GIF tag.
+                std::vector<uint8_t> wrapped;
                 uint32_t bytesLeft = sizeBytes;
                 while (bytesLeft >= 16)
                 {
@@ -2077,15 +2080,31 @@ void PS2Memory::processPendingTransfers()
                         chunk = PS2_SCRATCHPAD_SIZE - srcPhys;
                     if (chunk == 0)
                         break;
-                    m_seenGifCopy = true;
-                    m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
-                    submitGifPacket(GifPathId::Path3, m_scratchpad + srcPhys, chunk, false);
+                    if (chunk == bytesLeft && wrapped.empty())
+                    {
+                        m_seenGifCopy = true;
+                        m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
+                        submitGifPacket(GifPathId::Path3, m_scratchpad + srcPhys, chunk, false);
+                    }
+                    else
+                    {
+                        wrapped.insert(wrapped.end(), m_scratchpad + srcPhys, m_scratchpad + srcPhys + chunk);
+                    }
                     bytesLeft -= chunk;
                     srcPhys += chunk;
+                }
+                if (!wrapped.empty())
+                {
+                    m_seenGifCopy = true;
+                    m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
+                    submitGifPacket(GifPathId::Path3, wrapped.data(), static_cast<uint32_t>(wrapped.size()), false);
                 }
             }
             else
             {
+                // A transfer that runs past the end of memory wraps, but stays one GIF stream: split
+                // into separate packets, the part after the wrap would be parsed as a new GIF tag.
+                std::vector<uint8_t> wrapped;
                 uint32_t bytesLeft = sizeBytes;
                 while (bytesLeft >= 16)
                 {
@@ -2096,11 +2115,24 @@ void PS2Memory::processPendingTransfers()
                         chunk = PS2_RAM_SIZE - srcPhys;
                     if (chunk == 0)
                         break;
-                    m_seenGifCopy = true;
-                    m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
-                    submitGifPacket(GifPathId::Path3, m_rdram + srcPhys, chunk, false);
+                    if (chunk == bytesLeft && wrapped.empty())
+                    {
+                        m_seenGifCopy = true;
+                        m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
+                        submitGifPacket(GifPathId::Path3, m_rdram + srcPhys, chunk, false);
+                    }
+                    else
+                    {
+                        wrapped.insert(wrapped.end(), m_rdram + srcPhys, m_rdram + srcPhys + chunk);
+                    }
                     bytesLeft -= chunk;
                     srcPhys += chunk;
+                }
+                if (!wrapped.empty())
+                {
+                    m_seenGifCopy = true;
+                    m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
+                    submitGifPacket(GifPathId::Path3, wrapped.data(), static_cast<uint32_t>(wrapped.size()), false);
                 }
             }
         }
@@ -2337,6 +2369,8 @@ void PS2Memory::processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount)
         return;
     const uint64_t bytes64 = static_cast<uint64_t>(qwCount) * 16ull;
     uint32_t sizeBytes = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
+    // A packet that runs past the end of RDRAM wraps, but stays one GIF stream (see processPendingTransfers).
+    std::vector<uint8_t> wrapped;
     uint32_t bytesLeft = sizeBytes;
     while (bytesLeft >= 16)
     {
@@ -2348,12 +2382,25 @@ void PS2Memory::processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount)
         if (chunk == 0)
             break;
 
-        m_seenGifCopy = true;
-        m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
-        submitGifPacket(GifPathId::Path3, m_rdram + srcPhysAddr, chunk);
+        if (chunk == bytesLeft && wrapped.empty())
+        {
+            m_seenGifCopy = true;
+            m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
+            submitGifPacket(GifPathId::Path3, m_rdram + srcPhysAddr, chunk);
+        }
+        else
+        {
+            wrapped.insert(wrapped.end(), m_rdram + srcPhysAddr, m_rdram + srcPhysAddr + chunk);
+        }
 
         bytesLeft -= chunk;
         srcPhysAddr += chunk;
+    }
+    if (!wrapped.empty())
+    {
+        m_seenGifCopy = true;
+        m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
+        submitGifPacket(GifPathId::Path3, wrapped.data(), static_cast<uint32_t>(wrapped.size()));
     }
 }
 
