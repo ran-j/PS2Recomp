@@ -3307,6 +3307,136 @@ void register_ps2_runtime_expansion_tests()
             t.IsTrue(threw, "syscall from delay slot should throw to preserve block atomicity");
         });
 
+#define PS2X_TEXT(x) #x
+#define PS2X_EXPANDED_TEXT(x) PS2X_TEXT(x)
+#define PS2X_PINNED(...) PinnedCode{#__VA_ARGS__, [](R5900Context *ctx, PS2Runtime *runtime) { (void)runtime; __VA_ARGS__ }}
+        tc.Run("overflow-checked add/sub use unsigned arithmetic and raise Integer Overflow", [](TestCase &t)
+        {
+            // Signed overflow is undefined behaviour in C++, so the emitted code and the ADD32_OV/SUB32_OV
+            // macros must add and subtract in unsigned types. Every signed type they name must be a cast.
+            const auto onlySignedCasts = [](const std::string &code) {
+                for (const char *type : {"int32_t", "int64_t"})
+                {
+                    for (size_t pos = code.find(type); pos != std::string::npos; pos = code.find(type, pos + 1))
+                    {
+                        if (pos == 0 || (code[pos - 1] != 'u' && code[pos - 1] != '('))
+                            return false;
+                    }
+                }
+                return true;
+            };
+            const auto withoutSpaces = [](const std::string &code) {
+                std::string compact;
+                for (char c : code)
+                {
+                    if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
+                        compact += c;
+                }
+                return compact;
+            };
+
+            t.IsTrue(onlySignedCasts(PS2X_EXPANDED_TEXT(ADD32_OV(a, b, r, o))), "ADD32_OV should not add in a signed type");
+            t.IsTrue(onlySignedCasts(PS2X_EXPANDED_TEXT(SUB32_OV(a, b, r, o))), "SUB32_OV should not subtract in a signed type");
+
+            struct PinnedCode
+            {
+                const char *text;
+                void (*run)(R5900Context *, PS2Runtime *);
+            };
+            struct Row
+            {
+                uint64_t rs;
+                uint64_t rt;
+                bool overflows;
+                uint64_t result;
+            };
+            struct OverflowCase
+            {
+                const char *name;
+                uint32_t raw;
+                PinnedCode code;
+                std::vector<Row> rows;
+            };
+
+            constexpr uint64_t kMax64 = 0x7FFFFFFFFFFFFFFFull;
+            constexpr uint64_t kMin64 = 0x8000000000000000ull;
+            constexpr uint64_t kMax32 = 0x000000007FFFFFFFull;
+            constexpr uint64_t kMin32 = 0xFFFFFFFF80000000ull;
+            constexpr uint64_t kMinus1 = 0xFFFFFFFFFFFFFFFFull;
+            const uint32_t special = static_cast<uint32_t>(OPCODE_SPECIAL) << 26;
+
+            // rd/rt is $3, rs is $4 and rt is $5. Immediate forms ignore Row::rt.
+            const OverflowCase cases[] = {
+                {"DADD", special | (4u << 21) | (5u << 16) | (3u << 11) | SPECIAL_DADD,
+                 PS2X_PINNED({ uint64_t a = GPR_U64(ctx, 4); uint64_t b = GPR_U64(ctx, 5); uint64_t r = a + b; if ((int64_t)((a ^ r) & (b ^ r)) < 0) runtime->SignalException(ctx, EXCEPTION_INTEGER_OVERFLOW); else SET_GPR_U64(ctx, 3, r); }),
+                 {{kMax64, 1u, true, 0u}, {kMin64, kMinus1, true, 0u}, {kMax64, kMinus1, false, kMax64 - 1u}}},
+                {"DSUB", special | (4u << 21) | (5u << 16) | (3u << 11) | SPECIAL_DSUB,
+                 PS2X_PINNED({ uint64_t a = GPR_U64(ctx, 4); uint64_t b = GPR_U64(ctx, 5); uint64_t r = a - b; if ((int64_t)((a ^ b) & (a ^ r)) < 0) runtime->SignalException(ctx, EXCEPTION_INTEGER_OVERFLOW); else SET_GPR_U64(ctx, 3, r); }),
+                 {{kMin64, 1u, true, 0u}, {kMax64, kMinus1, true, 0u}, {0u, kMin64, true, 0u}, {kMinus1, kMin64, false, kMax64}}},
+                {"DADDI +1", (static_cast<uint32_t>(OPCODE_DADDI) << 26) | (4u << 21) | (3u << 16) | 0x0001u,
+                 PS2X_PINNED({ uint64_t src = GPR_U64(ctx, 4); uint64_t imm = (uint64_t)(int64_t)(int32_t)1; uint64_t res = src + imm; if ((int64_t)((src ^ res) & (imm ^ res)) < 0) runtime->SignalException(ctx, EXCEPTION_INTEGER_OVERFLOW); else SET_GPR_U64(ctx, 3, res); }),
+                 {{kMax64, 0u, true, 0u}, {kMinus1, 0u, false, 0u}}},
+                {"DADDI -1", (static_cast<uint32_t>(OPCODE_DADDI) << 26) | (4u << 21) | (3u << 16) | 0xFFFFu,
+                 PS2X_PINNED({ uint64_t src = GPR_U64(ctx, 4); uint64_t imm = (uint64_t)(int64_t)(int32_t)4294967295; uint64_t res = src + imm; if ((int64_t)((src ^ res) & (imm ^ res)) < 0) runtime->SignalException(ctx, EXCEPTION_INTEGER_OVERFLOW); else SET_GPR_U64(ctx, 3, res); }),
+                 {{kMin64, 0u, true, 0u}, {5u, 0u, false, 4u}}},
+                {"DADDIU +1", (static_cast<uint32_t>(OPCODE_DADDIU) << 26) | (4u << 21) | (3u << 16) | 0x0001u,
+                 PS2X_PINNED(SET_GPR_U64(ctx, 3, GPR_U64(ctx, 4) + (uint64_t)(int64_t)(int32_t)1);),
+                 {{kMax64, 0u, false, kMin64}}},
+                {"ADDI +1", (static_cast<uint32_t>(OPCODE_ADDI) << 26) | (4u << 21) | (3u << 16) | 0x0001u,
+                 PS2X_PINNED({ uint32_t tmp; bool ov; ADD32_OV(GPR_U32(ctx, 4), (int32_t)1, tmp, ov); if (ov) runtime->SignalException(ctx, EXCEPTION_INTEGER_OVERFLOW); else SET_GPR_S32(ctx, 3, (int32_t)tmp); }),
+                 {{kMax32, 0u, true, 0u}, {kMinus1, 0u, false, 0u}}},
+                {"ADDI -1", (static_cast<uint32_t>(OPCODE_ADDI) << 26) | (4u << 21) | (3u << 16) | 0xFFFFu,
+                 PS2X_PINNED({ uint32_t tmp; bool ov; ADD32_OV(GPR_U32(ctx, 4), (int32_t)4294967295, tmp, ov); if (ov) runtime->SignalException(ctx, EXCEPTION_INTEGER_OVERFLOW); else SET_GPR_S32(ctx, 3, (int32_t)tmp); }),
+                 {{kMin32, 0u, true, 0u}, {0u, 0u, false, kMinus1}}},
+                {"SUB", special | (4u << 21) | (5u << 16) | (3u << 11) | SPECIAL_SUB,
+                 PS2X_PINNED({ uint32_t tmp; bool ov; SUB32_OV(GPR_U32(ctx, 4), GPR_U32(ctx, 5), tmp, ov); if (ov) runtime->SignalException(ctx, EXCEPTION_INTEGER_OVERFLOW); else SET_GPR_S32(ctx, 3, (int32_t)tmp); }),
+                 {{kMin32, 1u, true, 0u}, {kMax32, kMinus1, true, 0u}, {kMinus1, kMin32, false, kMax32}}},
+            };
+
+            R5900Decoder decoder;
+            CodeGenerator generator({}, {});
+            PS2Runtime runtime;
+            R5900Context ctx{};
+            const uint64_t sentinel = 0x0123456789ABCDEFull;
+
+            for (const OverflowCase &overflowCase : cases)
+            {
+                const std::string name = overflowCase.name;
+                const Instruction inst = decoder.decodeInstruction(0x1000u, overflowCase.raw);
+                const std::string generated = generator.translateInstruction(inst);
+                t.Equals(withoutSpaces(generated), withoutSpaces(overflowCase.code.text), name + " emitted code should match the pinned code");
+                t.IsTrue(onlySignedCasts(generated), name + " should not add or subtract in a signed type");
+
+                for (const Row &row : overflowCase.rows)
+                {
+                    ctx = R5900Context{};
+                    ctx.pc = 0x1000u;
+                    ctx.r[3] = _mm_set_epi64x(0x3333333333333333LL, static_cast<int64_t>(sentinel));
+                    ctx.r[4] = _mm_set_epi64x(0, static_cast<int64_t>(row.rs));
+                    ctx.r[5] = _mm_set_epi64x(0, static_cast<int64_t>(row.rt));
+
+                    overflowCase.code.run(&ctx, &runtime);
+
+                    const std::string label = name + " rs=" + std::to_string(row.rs) + " rt=" + std::to_string(row.rt);
+                    if (row.overflows)
+                    {
+                        t.Equals(ctx.cop0_cause & COP0_CAUSE_EXCCODE_MASK, static_cast<uint32_t>(EXCEPTION_INTEGER_OVERFLOW) << 2,
+                                 label + " should raise Integer Overflow");
+                        t.Equals(ctx.cop0_epc, 0x1000u, label + " EPC should be the faulting instruction");
+                        t.Equals(GPR_U64((&ctx), 3), sentinel, label + " should leave the destination unchanged");
+                    }
+                    else
+                    {
+                        t.IsTrue((ctx.cop0_status & COP0_STATUS_EXL) == 0u, label + " should not raise an exception");
+                        t.Equals(GPR_U64((&ctx), 3), row.result, label + " result");
+                    }
+                }
+            }
+        });
+#undef PS2X_PINNED
+#undef PS2X_EXPANDED_TEXT
+#undef PS2X_TEXT
+
         tc.Run("VIF MSCAL and MSCNT toggle DBF and keep TOPS/ITOPS coherent", [](TestCase &t)
         {
             PS2Memory mem;

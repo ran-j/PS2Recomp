@@ -90,21 +90,21 @@ static inline uint32_t ps2_plzcw32(uint32_t x)
 #define ADD32_OV(rs, rt, result32, overflow)              \
     do                                                    \
     {                                                     \
-        int32_t _a = (int32_t)(rs);                       \
-        int32_t _b = (int32_t)(rt);                       \
-        int32_t _r = _a + _b;                             \
-        overflow = (((_a ^ _b) >= 0) && ((_a ^ _r) < 0)); \
-        result32 = (uint32_t)_r;                          \
+        uint32_t _a = (uint32_t)(rs);                     \
+        uint32_t _b = (uint32_t)(rt);                     \
+        uint32_t _r = _a + _b;                            \
+        overflow = (int32_t)((_a ^ _r) & (_b ^ _r)) < 0;  \
+        result32 = _r;                                    \
     } while (0);
 #define SUB32(a, b) ((uint32_t)((a) - (b)))
 #define SUB32_OV(rs, rt, result32, overflow)             \
     do                                                   \
     {                                                    \
-        int32_t _a = (int32_t)(rs);                      \
-        int32_t _b = (int32_t)(rt);                      \
-        int32_t _r = _a - _b;                            \
-        overflow = (((_a ^ _b) < 0) && ((_a ^ _r) < 0)); \
-        result32 = (uint32_t)_r;                         \
+        uint32_t _a = (uint32_t)(rs);                    \
+        uint32_t _b = (uint32_t)(rt);                    \
+        uint32_t _r = _a - _b;                           \
+        overflow = (int32_t)((_a ^ _b) & (_a ^ _r)) < 0; \
+        result32 = _r;                                   \
     } while (0);
 #define MUL32(a, b) ((uint32_t)((a) * (b)))
 #define DIV32(a, b) ((uint32_t)((a) / (b)))
