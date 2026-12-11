@@ -1502,6 +1502,57 @@ void register_ps2_runtime_expansion_tests()
                      "VMTIR to vi5 should still write vi5: " + toVi5);
         });
 
+        tc.Run("VU0 BC2F and BC2T test VPU-STAT VBS1 (VU1 running), not STATUS", [](TestCase &t)
+        {
+            // PCSX2 pcsx2/COP2.cpp: CP2COND is (VU0.VI[REG_VPU_STAT].US[0] >> 8) & 1, bit 8 of the VPU-STAT
+            // value CFC2 reads. BC2F/BC2FL branch when it is 0, BC2T/BC2TL when it is 1. VU0 STATUS is unrelated.
+            const auto bc2 = [](uint32_t condition)
+            {
+                return (OPCODE_COP2 << 26) | (static_cast<uint32_t>(COP2_BC) << 21) | (condition << 16) | 0x0003u;
+            };
+            const auto generate = [](uint32_t word)
+            {
+                R5900Decoder decoder;
+                CodeGenerator generator({}, {});
+                Function func;
+                func.name = "bc2_branch";
+                func.start = 0x1000;
+                func.end = 0x1014;
+                func.isRecompiled = true;
+                std::vector<Instruction> instructions;
+                instructions.push_back(decoder.decodeInstruction(0x1000u, word));
+                for (uint32_t address = 0x1004u; address < 0x1014u; address += 4u)
+                    instructions.push_back(decoder.decodeInstruction(address, 0u));
+                return generator.generateFunction(func, instructions, false);
+            };
+            const auto emitsCondition = [](const std::string &generated, const std::string &condition)
+            { return generated.find("= (" + condition + ");") != std::string::npos; };
+
+            R5900Context context{};
+            R5900Context *ctx = &context;
+            const std::string falseForms[] = {generate(bc2(COP2_BC_BCF)), generate(bc2(COP2_BC_BCFL))};
+            for (const std::string &generated : falseForms)
+            {
+                t.IsTrue(emitsCondition(generated, "!(ctx->vu0_vpu_stat & 0x100)"), "BC2F/BC2FL condition: " + generated);
+                ctx->vu0_status = 0x1;
+                ctx->vu0_vpu_stat = 0;
+                t.IsTrue(!(ctx->vu0_vpu_stat & 0x100), "BC2F is taken while VU1 is idle, whatever STATUS holds");
+                ctx->vu0_status = 0;
+                ctx->vu0_vpu_stat = 0x100;
+                t.IsFalse(!(ctx->vu0_vpu_stat & 0x100), "BC2F is not taken while VU1 runs");
+            }
+            const std::string trueForms[] = {generate(bc2(COP2_BC_BCT)), generate(bc2(COP2_BC_BCTL))};
+            for (const std::string &generated : trueForms)
+            {
+                t.IsTrue(emitsCondition(generated, "(ctx->vu0_vpu_stat & 0x100)"), "BC2T/BC2TL condition: " + generated);
+                ctx->vu0_status = 0x1;
+                ctx->vu0_vpu_stat = 0;
+                t.IsFalse((ctx->vu0_vpu_stat & 0x100), "BC2T is not taken while VU1 is idle, whatever STATUS holds");
+                ctx->vu0_status = 0;
+                ctx->vu0_vpu_stat = 0x100;
+                t.IsTrue((ctx->vu0_vpu_stat & 0x100), "BC2T is taken while VU1 runs");
+            }
+        });
 #undef PS2_RUN_EMITTED_VU0
 
         tc.Run("GS sprite draw applies XYOFFSET and fully-outside scissor should not render", [](TestCase &t)

@@ -441,8 +441,8 @@ namespace ps2recomp
             {
                 const uint8_t bcCond = static_cast<uint8_t>(m_branchInst.rt);
                 return (bcCond == COP2_BC_BCF || bcCond == COP2_BC_BCFL)
-                           ? "!(ctx->vu0_status & 0x1)"
-                           : "(ctx->vu0_status & 0x1)";
+                           ? "!(ctx->vu0_vpu_stat & 0x100)"
+                           : "(ctx->vu0_vpu_stat & 0x100)";
             }
             break;
         default:
