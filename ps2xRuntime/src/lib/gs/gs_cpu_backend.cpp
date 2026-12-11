@@ -175,6 +175,25 @@ namespace
         return (std::fabs(q) > 1.0e-8f) ? q : 1.0f;
     }
 
+    // The GS turns each texel coordinate into 12.4 fixed point and saturates it before the wrap mode
+    // runs (Sony's GS model, reconstructed in aap/libgpu2: TexCoordN in src/txm.c): a positive overflow
+    // becomes 0x7FFF, a negative overflow becomes zero. Saturating here also keeps the float-to-int
+    // conversions below defined, which they are not for NaN or out-of-range values. NaN has no hardware
+    // case; it maps to zero like an underflow, so every host samples the same texel.
+    constexpr float kGsTexCoordOverflow = 2048.0f; // 0x8000 in 12.4
+    constexpr float kGsTexCoordMax = 2047.9375f;   // 0x7FFF in 12.4
+
+    float saturateTexCoord(float coordinate)
+    {
+        if (std::isnan(coordinate))
+            return 0.0f;
+        if (coordinate >= kGsTexCoordOverflow)
+            return kGsTexCoordMax;
+        if (coordinate <= -kGsTexCoordOverflow)
+            return 0.0f;
+        return coordinate;
+    }
+
     u16 Rgba8888ToRgba5551(u32 c)
     {
         uint32_t r = ((c >> 0) & 0xFF) >> 3;
@@ -3090,6 +3109,7 @@ uint32_t GSCpuBackend::SampleTexture(const TextureSampler &sampler, float s, flo
 GSCpuBackend::TextureAxis GSCpuBackend::PrepareTextureAxis(float coordinate, int size, uint8_t mode, uint16_t regionMin, uint16_t regionMax, bool linear)
 {
     TextureAxis axis{};
+    coordinate = saturateTexCoord(coordinate);
     if (!linear)
     {
         axis.c0 = wrapTextureCoordinate(static_cast<int>(coordinate), size, mode, regionMin, regionMax);
