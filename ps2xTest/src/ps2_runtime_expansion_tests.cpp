@@ -1391,6 +1391,99 @@ void register_ps2_runtime_expansion_tests()
                      "TPC should point at the first instruction not executed");
         });
 
+        // VU0 macro tests below compare the code the recompiler emits with the code they run (whitespace
+        // ignored), so the checked results are the ones a recompiled game gets.
+#define PS2_RUN_EMITTED_VU0(t, emitted, ...)                                                            \
+    do                                                                                                  \
+    {                                                                                                   \
+        t.Equals(squeezeVu0Code(emitted), squeezeVu0Code(#__VA_ARGS__), "test runs the emitted code"); \
+        __VA_ARGS__                                                                                     \
+    } while (0)
+
+        tc.Run("VU0 VMAX and VMINI order lanes like PCSX2 fp_max and fp_min", [](TestCase &t)
+        {
+            // Expected values: fp_max/fp_min in PCSX2 pcsx2/VUops.cpp compare the bits as s32 and take the
+            // other result when both are negative. _mm_max_ps/_mm_min_ps returned -0 for max(+0, -0) and 1.0
+            // for max(0x7FFFFFFF, 1.0), because the host reads 0x7FFFFFFF as NaN.
+            const auto squeezeVu0Code = [](const std::string &code)
+            {
+                std::string out;
+                for (char c : code)
+                    if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
+                        out += c;
+                return out;
+            };
+            const auto emit = [](uint32_t word)
+            {
+                R5900Decoder decoder;
+                CodeGenerator generator({}, {});
+                return generator.translateInstruction(decoder.decodeInstruction(0x1000u, word));
+            };
+            // Special1 table: 010010 1 dest(4) ft(5) fs(5) fd(5) function(6), dest xyzw.
+            const auto special1 = [](uint32_t function, uint32_t ft, uint32_t fs, uint32_t fd)
+            {
+                return (OPCODE_COP2 << 26) | (1u << 25) | (0xFu << 21) | (ft << 16) | (fs << 11) | (fd << 6) | function;
+            };
+            const auto setLanes = [](uint32_t x, uint32_t y, uint32_t z, uint32_t w)
+            { return _mm_castsi128_ps(_mm_set_epi32(static_cast<int>(w), static_cast<int>(z), static_cast<int>(y), static_cast<int>(x))); };
+            const auto lane = [](__m128 v, int index)
+            {
+                alignas(16) uint32_t lanes[4];
+                _mm_store_si128(reinterpret_cast<__m128i *>(lanes), _mm_castps_si128(v));
+                return lanes[index];
+            };
+
+            R5900Context context{};
+            R5900Context *ctx = &context;
+            // fs: +0, 0x7FFFFFFF, -1.0, -max. ft: -0, 1.0, -2.0, -0x80000001 (exponent 0, a negative zero).
+            const __m128 fs = setLanes(0x00000000u, 0x7FFFFFFFu, 0xBF800000u, 0xFFFFFFFFu);
+            const __m128 ft = setLanes(0x80000000u, 0x3F800000u, 0xC0000000u, 0x80000001u);
+
+            ctx->vu0_vf[1] = fs;
+            ctx->vu0_vf[2] = ft;
+            PS2_RUN_EMITTED_VU0(t, emit(special1(VU0_S1_VMAX, 2, 1, 3)),
+                { __m128 res = ps2_vu_max(ctx->vu0_vf[1], ctx->vu0_vf[2]); __m128i mask = _mm_set_epi32(-1, -1, -1, -1); ctx->vu0_vf[3] = _mm_blendv_ps(ctx->vu0_vf[3], res, _mm_castsi128_ps(mask)); });
+            t.Equals(lane(ctx->vu0_vf[3], 0), 0x00000000u, "VMAX(+0, -0) is +0");
+            t.Equals(lane(ctx->vu0_vf[3], 1), 0x7FFFFFFFu, "VMAX(0x7FFFFFFF, 1.0) is 0x7FFFFFFF");
+            t.Equals(lane(ctx->vu0_vf[3], 2), 0xBF800000u, "VMAX(-1.0, -2.0) is -1.0");
+            t.Equals(lane(ctx->vu0_vf[3], 3), 0x80000001u, "VMAX(-max, 0x80000001) is 0x80000001");
+
+            PS2_RUN_EMITTED_VU0(t, emit(special1(VU0_S1_VMINI, 2, 1, 4)),
+                { __m128 res = ps2_vu_min(ctx->vu0_vf[1], ctx->vu0_vf[2]); __m128i mask = _mm_set_epi32(-1, -1, -1, -1); ctx->vu0_vf[4] = _mm_blendv_ps(ctx->vu0_vf[4], res, _mm_castsi128_ps(mask)); });
+            t.Equals(lane(ctx->vu0_vf[4], 0), 0x80000000u, "VMINI(+0, -0) is -0");
+            t.Equals(lane(ctx->vu0_vf[4], 1), 0x3F800000u, "VMINI(0x7FFFFFFF, 1.0) is 1.0");
+            t.Equals(lane(ctx->vu0_vf[4], 2), 0xC0000000u, "VMINI(-1.0, -2.0) is -2.0");
+            t.Equals(lane(ctx->vu0_vf[4], 3), 0xFFFFFFFFu, "VMINI(-max, 0x80000001) is -max");
+
+            // Broadcast forms: ft.x is -0, ft.w is 0x80000001.
+            PS2_RUN_EMITTED_VU0(t, emit(special1(VU0_S1_VMAXx, 2, 1, 5)),
+                { __m128 res = ps2_vu_max(ctx->vu0_vf[1], _mm_shuffle_ps(ctx->vu0_vf[2], ctx->vu0_vf[2], _MM_SHUFFLE(0,0,0,0))); __m128i mask = _mm_set_epi32(-1, -1, -1, -1); ctx->vu0_vf[5] = _mm_blendv_ps(ctx->vu0_vf[5], res, _mm_castsi128_ps(mask)); });
+            t.Equals(lane(ctx->vu0_vf[5], 0), 0x00000000u, "VMAXx(+0, -0) is +0");
+            t.Equals(lane(ctx->vu0_vf[5], 1), 0x7FFFFFFFu, "VMAXx(0x7FFFFFFF, -0) is 0x7FFFFFFF");
+            t.Equals(lane(ctx->vu0_vf[5], 2), 0x80000000u, "VMAXx(-1.0, -0) is -0");
+
+            PS2_RUN_EMITTED_VU0(t, emit(special1(VU0_S1_VMINIw, 2, 1, 6)),
+                { __m128 res = ps2_vu_min(ctx->vu0_vf[1], _mm_shuffle_ps(ctx->vu0_vf[2], ctx->vu0_vf[2], _MM_SHUFFLE(3,3,3,3))); __m128i mask = _mm_set_epi32(-1, -1, -1, -1); ctx->vu0_vf[6] = _mm_blendv_ps(ctx->vu0_vf[6], res, _mm_castsi128_ps(mask)); });
+            t.Equals(lane(ctx->vu0_vf[6], 0), 0x80000001u, "VMINIw(+0, 0x80000001) is 0x80000001");
+            t.Equals(lane(ctx->vu0_vf[6], 2), 0xBF800000u, "VMINIw(-1.0, 0x80000001) is -1.0");
+            t.Equals(lane(ctx->vu0_vf[6], 3), 0xFFFFFFFFu, "VMINIw(-max, 0x80000001) is -max");
+
+            // I forms with I = -0.
+            const uint32_t minusZero = 0x80000000u;
+            std::memcpy(&ctx->vu0_i, &minusZero, sizeof(minusZero));
+            PS2_RUN_EMITTED_VU0(t, emit(special1(VU0_S1_VMAXi, 0, 1, 7)),
+                { __m128 res = ps2_vu_max(ctx->vu0_vf[1], _mm_set1_ps(ctx->vu0_i)); __m128i mask = _mm_set_epi32(-1, -1, -1, -1); ctx->vu0_vf[7] = _mm_blendv_ps(ctx->vu0_vf[7], res, _mm_castsi128_ps(mask)); });
+            t.Equals(lane(ctx->vu0_vf[7], 0), 0x00000000u, "VMAXi(+0, -0) is +0");
+            t.Equals(lane(ctx->vu0_vf[7], 1), 0x7FFFFFFFu, "VMAXi(0x7FFFFFFF, -0) is 0x7FFFFFFF");
+
+            PS2_RUN_EMITTED_VU0(t, emit(special1(VU0_S1_VMINIi, 0, 1, 8)),
+                { __m128 res = ps2_vu_min(ctx->vu0_vf[1], _mm_set1_ps(ctx->vu0_i)); __m128i mask = _mm_set_epi32(-1, -1, -1, -1); ctx->vu0_vf[8] = _mm_blendv_ps(ctx->vu0_vf[8], res, _mm_castsi128_ps(mask)); });
+            t.Equals(lane(ctx->vu0_vf[8], 0), 0x80000000u, "VMINIi(+0, -0) is -0");
+            t.Equals(lane(ctx->vu0_vf[8], 1), 0x80000000u, "VMINIi(0x7FFFFFFF, -0) is -0");
+        });
+
+#undef PS2_RUN_EMITTED_VU0
+
         tc.Run("GS sprite draw applies XYOFFSET and fully-outside scissor should not render", [](TestCase &t)
         {
             std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
