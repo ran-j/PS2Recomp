@@ -348,6 +348,15 @@ inline float ps2_fmin(float a, float b)
     return ps2_forder_key(b) < ps2_forder_key(a) ? b : a;
 }
 
+// C.EQ.S, C.LT.S and C.LE.S read a value with exponent 0 as zero (so +0, -0 and 0x00000001 are equal) and order
+// the rest like MAX.S, exponent 255 included. Checked against ps2autotests tests/cpu/ee_fpu/compare.expected.
+inline int32_t ps2_fcompare_key(float x)
+{
+    if ((std::bit_cast<uint32_t>(x) & PS2_FLOAT_EXP_MASK) == 0u)
+        return 0;
+    return ps2_forder_key(x);
+}
+
 enum class Ps2VecOp
 {
     Add,
@@ -964,11 +973,11 @@ inline void ps2_pmthl_lw(Ctx *ctx, __m128i value)
 #define FPU_CVT_L_S(a) ((int64_t)(float)(a))
 #define FPU_C_F_S(a, b) (0)
 #define FPU_C_UN_S(a, b) (isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_EQ_S(a, b) ((float)(a) == (float)(b))
+#define FPU_C_EQ_S(a, b) (ps2_fcompare_key((float)(a)) == ps2_fcompare_key((float)(b)))
 #define FPU_C_UEQ_S(a, b) ((float)(a) == (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_OLT_S(a, b) ((float)(a) < (float)(b))
+#define FPU_C_OLT_S(a, b) (ps2_fcompare_key((float)(a)) < ps2_fcompare_key((float)(b)))
 #define FPU_C_ULT_S(a, b) ((float)(a) < (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_OLE_S(a, b) ((float)(a) <= (float)(b))
+#define FPU_C_OLE_S(a, b) (ps2_fcompare_key((float)(a)) <= ps2_fcompare_key((float)(b)))
 #define FPU_C_ULE_S(a, b) ((float)(a) <= (float)(b) || isnan((float)(a)) || isnan((float)(b)))
 #define FPU_C_SF_S(a, b) (0)
 #define FPU_C_NGLE_S(a, b) (isnan((float)(a)) || isnan((float)(b)))
