@@ -109,7 +109,6 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_enabledDmacMask = 0xFFFFFFFFu;
     m_currentThreadId = 0;
     m_rescheduleRequested = false;
-    m_timeSliceExpired = false;
     m_insideInterrupt = false;
     m_pendingEeTimerInterrupts = 0u;
     m_eeCycle = 0u;
@@ -325,10 +324,9 @@ void EeScheduler::run()
         {
             GuestThread *preempted = currentThread();
             assert(preempted != nullptr);
-            enqueueReady(*preempted, !m_timeSliceExpired);
+            enqueueReady(*preempted, true);
             m_currentThreadId = 0;
             m_rescheduleRequested = false;
-            m_timeSliceExpired = false;
         }
     }
 
@@ -387,11 +385,14 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
         return false;
     }
 
+    // The EE kernel never time-slices threads of equal priority: a peer only runs once the current
+    // thread blocks or rotates the ready queue. Only a strictly higher priority preempts here, and the
+    // preempted thread keeps the head of its ready queue.
     const GuestThread *running = currentThread();
-    if (running != nullptr && hasReadyAtOrAbovePriority(running->currentPriority))
+    if (running != nullptr && running->currentPriority > 0 &&
+        hasReadyAtOrAbovePriority(running->currentPriority - 1))
     {
         m_rescheduleRequested = true;
-        m_timeSliceExpired = true;
         return true;
     }
 
@@ -842,7 +843,6 @@ void EeScheduler::transferIfRequested(bool interruptSafe)
         m_currentThreadId = 0;
     }
     m_rescheduleRequested = false;
-    m_timeSliceExpired = false;
     publishSnapshot();
     throw EeDispatcherTransfer{};
 }
@@ -1760,15 +1760,13 @@ void EeScheduler::applyPendingPreemption()
     if (m_currentThreadId == 0)
     {
         m_rescheduleRequested = false;
-        m_timeSliceExpired = false;
         return;
     }
     GuestThread *self = currentThread();
     assert(self != nullptr);
-    enqueueReady(*self, !m_timeSliceExpired);
+    enqueueReady(*self, true);
     m_currentThreadId = 0;
     m_rescheduleRequested = false;
-    m_timeSliceExpired = false;
 }
 
 void EeScheduler::processPendingEvents()
@@ -2138,7 +2136,6 @@ bool EeScheduler::hasReadyAtOrAbovePriority(int priority) const
 void EeScheduler::renewTimeSlice()
 {
     m_sliceEndCycle = m_eeCycle + kDefaultTimeSliceCycles;
-    m_timeSliceExpired = false;
 }
 
 void EeScheduler::copyMainContextToRuntime()
