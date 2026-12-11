@@ -326,6 +326,28 @@ inline float ps2_cvt_s_w(int32_t value)
     return value < 0 ? -truncated : truncated;
 }
 
+// Orders PS2 floats by their bit pattern read as sign and magnitude: -0 sorts just below +0 and exponent 255
+// is an ordinary exponent.
+inline int32_t ps2_forder_key(float x)
+{
+    const uint32_t b = std::bit_cast<uint32_t>(x);
+    if (b & PS2_FLOAT_SIGN_MASK)
+        return -static_cast<int32_t>(b & ~PS2_FLOAT_SIGN_MASK) - 1;
+    return static_cast<int32_t>(b);
+}
+
+// MAX.S and MIN.S return one operand unchanged, never flushed: max(-0, +0) is +0, min(+0, -0) is -0, and
+// 0x7FFFFFFF is above every other value. Checked against ps2autotests tests/cpu/ee_fpu/arithmetic.expected.
+inline float ps2_fmax(float a, float b)
+{
+    return ps2_forder_key(a) < ps2_forder_key(b) ? b : a;
+}
+
+inline float ps2_fmin(float a, float b)
+{
+    return ps2_forder_key(b) < ps2_forder_key(a) ? b : a;
+}
+
 enum class Ps2VecOp
 {
     Add,
@@ -926,6 +948,8 @@ inline void ps2_pmthl_lw(Ctx *ctx, __m128i value)
 #define FPU_ABS_S(a) fabsf((float)(a))
 #define FPU_MOV_S(a) ((float)(a))
 #define FPU_NEG_S(a) (-(float)(a))
+#define FPU_MAX_S(a, b) ps2_fmax((float)(a), (float)(b))
+#define FPU_MIN_S(a, b) ps2_fmin((float)(a), (float)(b))
 #define FPU_ROUND_L_S(a) ((int64_t)roundf((float)(a)))
 #define FPU_TRUNC_L_S(a) ((int64_t)(float)(a))
 #define FPU_CEIL_L_S(a) ((int64_t)ceilf((float)(a)))
