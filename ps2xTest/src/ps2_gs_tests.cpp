@@ -1203,6 +1203,74 @@ void register_ps2_gs_tests()
                      "with PABE enabled, high-alpha source pixels should still use the configured ALPHA blend");
         });
 
+        tc.Run("COLCLAMP=0 keeps the low 8 bits of blended RGB, COLCLAMP=1 saturates", [](TestCase &t)
+        {
+            // ALPHA = (A - B) * FIX / 128 + D with FIX = 0x80. Additive: A=Cs, B=0, D=Cd.
+            // Subtractive: A=0, B=Cs, D=Cd. GS manual 3.9.2: CLAMP=0 masks each channel to 8 bits.
+            constexpr uint64_t kAdditive = (0x80ull << 32) | (0ull << 0) | (2ull << 2) | (2ull << 4) | (1ull << 6);
+            constexpr uint64_t kSubtractive = (0x80ull << 32) | (2ull << 0) | (0ull << 2) | (2ull << 4) | (1ull << 6);
+            constexpr uint32_t kDestination = 0x00F01008u; // r=0x08 g=0x10 b=0xF0
+            constexpr uint64_t kSource = 0x80202020ull;    // r=g=b=0x20, a=0x80
+            constexpr uint32_t kSpriteWidth = 16u;
+
+            struct ClampCase
+            {
+                const char *name;
+                uint64_t alpha;
+                uint64_t colclamp;
+                uint32_t expected;
+            };
+            const ClampCase cases[] = {
+                // 0x08+0x20=0x28, 0x10+0x20=0x30, 0xF0+0x20=0x110 -> 0x10 wrapped or 0xFF clamped.
+                {"additive, COLCLAMP=0", kAdditive, 0ull, 0x80103028u},
+                {"additive, COLCLAMP=1", kAdditive, 1ull, 0x80FF3028u},
+                // 0x08-0x20=-0x18 -> 0xE8 wrapped or 0 clamped; 0x10-0x20=-0x10 -> 0xF0 or 0; 0xF0-0x20=0xD0.
+                {"subtractive, COLCLAMP=0", kSubtractive, 0ull, 0x80D0F0E8u},
+                {"subtractive, COLCLAMP=1", kSubtractive, 1ull, 0x80D00000u},
+            };
+
+            for (const ClampCase &item : cases)
+            {
+                for (const bool sprite : {false, true})
+                {
+                    std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+                    GS gs;
+                    gs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
+                    for (uint32_t x = 0; x < kSpriteWidth; ++x)
+                    {
+                        writeReferencePSMCT32Pixel(vram, 0u, 1u, x, 0u, kDestination);
+                    }
+
+                    gs.writeRegister(GS_REG_FRAME_1, (1ull << 16)); // FBW=1, PSMCT32, FBP=0
+                    gs.writeRegister(GS_REG_ZBUF_1, (1ull << 32));
+                    gs.writeRegister(GS_REG_SCISSOR_1, (63ull << 16) | (63ull << 48));
+                    gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
+                    gs.writeRegister(GS_REG_TEST_1, 0x30000ull);
+                    gs.writeRegister(GS_REG_ALPHA_1, item.alpha);
+                    gs.writeRegister(GS_REG_COLCLAMP, item.colclamp);
+                    gs.writeRegister(GS_REG_RGBAQ, kSource);
+                    if (sprite)
+                    {
+                        gs.writeRegister(GS_REG_PRIM, static_cast<uint64_t>(GS_PRIM_SPRITE) | (1ull << 6));
+                        gs.writeRegister(GS_REG_XYZ2, 0ull);
+                        gs.writeRegister(GS_REG_XYZ2, (static_cast<uint64_t>(kSpriteWidth) << 4) | (16ull << 16));
+                    }
+                    else
+                    {
+                        gs.writeRegister(GS_REG_PRIM, static_cast<uint64_t>(GS_PRIM_POINT) | (1ull << 6));
+                        gs.writeRegister(GS_REG_XYZ2, 0ull);
+                    }
+
+                    const uint32_t pixelCount = sprite ? kSpriteWidth : 1u;
+                    for (uint32_t x = 0; x < pixelCount; ++x)
+                    {
+                        t.Equals(readReferencePSMCT32Pixel(vram, 0u, 1u, x, 0u), item.expected,
+                                 std::string(item.name) + (sprite ? ", sprite pixel " : ", point pixel ") + std::to_string(x));
+                    }
+                }
+            }
+        });
+
         tc.Run("FBA forces the framebuffer alpha high bit on CT32 writes", [](TestCase &t)
         {
             std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
