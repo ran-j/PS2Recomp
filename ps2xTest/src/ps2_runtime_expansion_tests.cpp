@@ -1482,6 +1482,26 @@ void register_ps2_runtime_expansion_tests()
             t.Equals(lane(ctx->vu0_vf[8], 1), 0x80000000u, "VMINIi(0x7FFFFFFF, -0) is -0");
         });
 
+        tc.Run("VU0 VMTIR to vi0 writes nothing", [](TestCase &t)
+        {
+            // vi0 is hardwired to 0: PCSX2 _vuMTIR in pcsx2/VUops.cpp returns early when it is 0.
+            // Special2 table, VMTIR it, fs.fsf: 010010 1 fsf(2) 00 it(5) fs(5) 01111 111100.
+            const auto vmtir = [](uint32_t it, uint32_t fs, uint32_t fsf)
+            {
+                return (OPCODE_COP2 << 26) | (1u << 25) | (fsf << 21) | (it << 16) | (fs << 11) | ((VU0_S2_VMTIR >> 2) << 6) | 0x3Cu | (VU0_S2_VMTIR & 0x3u);
+            };
+            R5900Decoder decoder;
+            CodeGenerator generator({}, {});
+
+            const std::string toVi0 = generator.translateInstruction(decoder.decodeInstruction(0x1000u, vmtir(0, 1, 2)));
+            t.IsTrue(toVi0.find(';') == std::string::npos && toVi0.find("ctx->vi") == std::string::npos,
+                     "VMTIR to vi0 should emit no statement: " + toVi0);
+
+            const std::string toVi5 = generator.translateInstruction(decoder.decodeInstruction(0x1000u, vmtir(5, 1, 2)));
+            t.IsTrue(toVi5.find("ctx->vi[5] = (uint16_t)(bits & 0xFFFF);") != std::string::npos,
+                     "VMTIR to vi5 should still write vi5: " + toVi5);
+        });
+
 #undef PS2_RUN_EMITTED_VU0
 
         tc.Run("GS sprite draw applies XYOFFSET and fully-outside scissor should not render", [](TestCase &t)
