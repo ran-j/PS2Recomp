@@ -673,7 +673,8 @@ void EeScheduler::sleepCurrent()
     if (self->wakeupCount != 0u)
     {
         --self->wakeupCount;
-        setReturnS32(&self->activeContext(), KE_OK);
+        // The EE kernel's SleepThread returns the caller's thread id.
+        setReturnS32(&self->activeContext(), self->id);
         return;
     }
     blockCurrent(EeWaitState{EeWaitReason::Sleep, std::monostate{}});
@@ -698,7 +699,7 @@ int EeScheduler::wakeupThread(int id, bool interruptSafe)
     if ((target->status == EeThreadStatus::Waiting || target->status == EeThreadStatus::WaitingSuspended) &&
         target->wait.reason == EeWaitReason::Sleep)
     {
-        makeReady(*target, KE_OK, interruptSafe);
+        makeReady(*target, target->id, interruptSafe);
     }
     else
     {

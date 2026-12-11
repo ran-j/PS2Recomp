@@ -752,6 +752,35 @@ void register_ps2_runtime_kernel_tests()
                      "the resumed waiter should re-enter its priority queue once");
         });
 
+        tc.Run("SleepThread returns the thread id like the real kernel", [](TestCase &t)
+        {
+            TestEnv env;
+            EeScheduler &ee = env.runtime.eeScheduler();
+            ee.reset(env.rdram.data(), env.ctx);
+            ee.bindMainContextForSyscall(env.ctx, env.rdram.data());
+            GuestThread *mainThread = ee.thread(EeScheduler::kMainThreadId);
+
+            // ps2autotests kernel/ee/thread/sleep: both paths return the thread id.
+            mainThread->wakeupCount = 1u;
+            ee.sleepCurrent();
+            t.Equals(getRegS32(mainThread->context, 2), EeScheduler::kMainThreadId,
+                     "SleepThread with a pending wakeup should return the thread id");
+
+            bool slept = false;
+            try
+            {
+                ee.sleepCurrent();
+            }
+            catch (const EeDispatcherTransfer &)
+            {
+                slept = true;
+            }
+            t.IsTrue(slept, "SleepThread without a pending wakeup should block");
+            ee.wakeupThread(EeScheduler::kMainThreadId, false);
+            t.Equals(getRegS32(mainThread->context, 2), EeScheduler::kMainThreadId,
+                     "SleepThread woken by WakeupThread should return the thread id");
+        });
+
         tc.Run("SetupThread keeps async callback stacks out of a top-of-RAM main stack", [](TestCase &t)
         {
             TestEnv env;
