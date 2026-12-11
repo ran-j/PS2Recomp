@@ -1246,6 +1246,12 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
         return true;
     }
 
+    // D_ENABLEW is the write port of the DMAC suspend register; reads come from D_ENABLER.
+    if (address == 0x1000F590u)
+    {
+        m_ioRegisters[0x1000F520u] = value;
+    }
+
     m_ioRegisters[address] = value;
 
     if (address >= 0x10003C00u && address < 0x10003E00u)

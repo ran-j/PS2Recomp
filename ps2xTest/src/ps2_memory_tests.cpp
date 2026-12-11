@@ -345,6 +345,24 @@ void register_ps2_memory_tests()
             t.Equals(mem.readIORegister(kTimerBases[1] + 0x30u), 0x3456u, "Timer1 HOLD should be 16-bit");
         });
 
+        tc.Run("D_ENABLEW writes are visible at D_ENABLER", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            constexpr uint32_t kDEnableR = 0x1000F520u;
+            constexpr uint32_t kDEnableW = 0x1000F590u;
+
+            mem.write32(kDEnableW, 0x10000u);
+            t.Equals(mem.read32(kDEnableR) & 0x10000u, 0x10000u, "suspend written to D_ENABLEW should read back from D_ENABLER");
+
+            mem.write32(kDEnableW, 0u);
+            t.Equals(mem.read32(kDEnableR) & 0x10000u, 0u, "resume written to D_ENABLEW should clear the bit in D_ENABLER");
+
+            mem.write16(kDEnableW + 2u, 0x1u);
+            t.Equals(mem.read32(kDEnableR) & 0x10000u, 0x10000u, "halfword write to D_ENABLEW should also reach D_ENABLER");
+        });
+
         tc.Run("EE Timer2 compare and overflow flags raise INTC_TIM2 and clear on write-one", [](TestCase &t)
         {
             PS2Memory mem;
