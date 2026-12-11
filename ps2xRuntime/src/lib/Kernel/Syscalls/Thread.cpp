@@ -112,7 +112,8 @@ namespace ps2_syscalls
             const int priority = static_cast<int>(getRegU32(ctx, 5));
             int oldPriority = 0;
             const int result = ee.changePriority(id, priority, interruptSafe, oldPriority);
-            setReturnS32(ctx, result);
+            // The EE kernel returns the previous priority; middleware (CRI ADX) restores it after locking.
+            setReturnS32(ctx, result == KE_OK ? oldPriority : result);
             ee.transferIfRequested(interruptSafe);
         }
 
@@ -133,8 +134,10 @@ namespace ps2_syscalls
                               bool interruptSafe)
         {
             EeScheduler &ee = scheduler(rdram, ctx, runtime);
-            const int result = ee.wakeupThread(static_cast<int>(getRegU32(ctx, 4)), interruptSafe);
-            setReturnS32(ctx, result);
+            const int id = static_cast<int>(getRegU32(ctx, 4));
+            // The EE kernel returns the thread id on success.
+            const int result = ee.wakeupThread(id, interruptSafe);
+            setReturnS32(ctx, result == KE_OK ? id : result);
             ee.transferIfRequested(interruptSafe);
         }
 
@@ -247,7 +250,8 @@ namespace ps2_syscalls
         {
             runtime->guestFree(ownedStack);
         }
-        setReturnS32(ctx, result);
+        // The EE kernel returns the thread id on success.
+        setReturnS32(ctx, result == KE_OK ? id : result);
     }
 
     void StartThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -282,7 +286,8 @@ namespace ps2_syscalls
             target->ownsStack = true;
         }
         const int result = ee.startThread(id, arg, *ctx, false);
-        setReturnS32(ctx, result);
+        // The EE kernel returns the thread id on success.
+        setReturnS32(ctx, result == KE_OK ? id : result);
         ee.transferIfRequested(false);
     }
 
@@ -301,28 +306,38 @@ namespace ps2_syscalls
     void TerminateThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         EeScheduler &ee = scheduler(rdram, ctx, runtime);
+        const int id = static_cast<int>(getRegU32(ctx, 4));
         uint32_t ownedStack = 0;
-        const int result = ee.terminateThread(static_cast<int>(getRegU32(ctx, 4)), ownedStack, false);
+        const int result = ee.terminateThread(id, ownedStack, false);
         if (ownedStack != 0u)
         {
             runtime->guestFree(ownedStack);
         }
-        setReturnS32(ctx, result);
+        // The EE kernel returns the thread id on success.
+        setReturnS32(ctx, result == KE_OK ? id : result);
     }
 
     void SuspendThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         EeScheduler &ee = scheduler(rdram, ctx, runtime);
-        const int result = ee.suspendThread(static_cast<int>(getRegU32(ctx, 4)), false);
-        setReturnS32(ctx, result);
+        int id = static_cast<int>(getRegU32(ctx, 4));
+        if (id == 0)
+        {
+            id = ee.currentThreadId();
+        }
+        // The EE kernel returns the thread id on success; CRI middleware checks for it.
+        const int result = ee.suspendThread(id, false);
+        setReturnS32(ctx, result == KE_OK ? id : result);
         ee.transferIfRequested(false);
     }
 
     void ResumeThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         EeScheduler &ee = scheduler(rdram, ctx, runtime);
-        const int result = ee.resumeThread(static_cast<int>(getRegU32(ctx, 4)), false);
-        setReturnS32(ctx, result);
+        const int id = static_cast<int>(getRegU32(ctx, 4));
+        // CRI Sofdec only wakes its decoder after ResumeThread(t) == t, as on the real kernel.
+        const int result = ee.resumeThread(id, false);
+        setReturnS32(ctx, result == KE_OK ? id : result);
         ee.transferIfRequested(false);
     }
 
@@ -345,14 +360,22 @@ namespace ps2_syscalls
             setReturnS32(ctx, KE_UNKNOWN_THID);
             return;
         }
-        auto *status = getEeGuestStruct<ee_thread_status_t>(rdram, getRegU32(ctx, 5));
+        // The EE kernel returns the thread's status bits, and still does so for a null struct.
+        const int rawStatus = rawThreadStatus(thread->status);
+        const uint32_t statusAddress = getRegU32(ctx, 5);
+        if (statusAddress == 0u)
+        {
+            setReturnS32(ctx, rawStatus);
+            return;
+        }
+        auto *status = getEeGuestStruct<ee_thread_status_t>(rdram, statusAddress);
         if (!status)
         {
             setReturnS32(ctx, KE_ERROR);
             return;
         }
         *status = {};
-        status->status = rawThreadStatus(thread->status);
+        status->status = rawStatus;
         status->func = thread->entry;
         status->stack = thread->stack;
         status->stack_size = static_cast<int>(thread->stackSize);
@@ -364,7 +387,7 @@ namespace ps2_syscalls
         status->waitType = rawWaitType(thread->wait.reason);
         status->waitId = waitId(*thread);
         status->wakeupCount = thread->wakeupCount;
-        setReturnS32(ctx, KE_OK);
+        setReturnS32(ctx, rawStatus);
     }
 
     void iReferThreadStatus(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -376,7 +399,6 @@ namespace ps2_syscalls
     {
         EeScheduler &ee = scheduler(rdram, ctx, runtime);
         ee.sleepCurrent();
-        setReturnS32(ctx, KE_OK);
     }
 
     void WakeupThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
