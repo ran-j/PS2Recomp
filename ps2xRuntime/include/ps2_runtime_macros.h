@@ -784,9 +784,6 @@ inline __m128i ps2_ppacb(__m128i rs, __m128i rt)
 #define PS2_PINTH(a, b) _mm_unpacklo_epi16(_mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)))
 #define PS2_PINTEH(a, b) _mm_unpackhi_epi16(_mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)))
 
-// Packed Multiply-Add (PMADD)
-#define PS2_PMADDW(a, b) _mm_add_epi32(_mm_mullo_epi32(_mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(1, 0, 3, 2)), _mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(1, 0, 3, 2))), _mm_mullo_epi32(_mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0))))
-
 // Packed Variable Shifts
 #define PS2_PSLLVW(a, b) _mm_custom_sllv_epi32((__m128i)(a), (__m128i)(b))
 #define PS2_PSRLVW(a, b) _mm_custom_srlv_epi32((__m128i)(a), (__m128i)(b))
@@ -914,6 +911,185 @@ inline void ps2_pmthl_lw(Ctx *ctx, __m128i value)
 #define PS2_PMFHL_LH(ctx) ps2_pmfhl(ctx, 3)
 #define PS2_PMFHL_SH(ctx) ps2_pmfhl(ctx, 4)
 #define PS2_PMTHL_LW(ctx, value) ps2_pmthl_lw(ctx, value)
+
+// MMI multiply and divide. LO and HI are 128-bit registers here too: words 0-1 are lo/hi and words 2-3
+// are lo1/hi1. The word forms work like two MULT/DIV units side by side: rs/rt word 0 uses HI0/LO0 and
+// word 2 uses HI1/LO1. Halfword forms write eight separate 32-bit results (same as PCSX2's MMI.cpp).
+inline void ps2_set_hilo_from_u64(uint64_t &hi, uint64_t &lo, uint64_t value)
+{
+    lo = Ps2SignExt32ToU64(static_cast<uint32_t>(value));
+    hi = Ps2SignExt32ToU64(static_cast<uint32_t>(value >> 32));
+}
+
+inline void ps2_divide_s32(int32_t dividend, int32_t divisor, int32_t &quotient, int32_t &remainder)
+{
+    if (dividend == INT32_MIN && divisor == -1)
+    {
+        quotient = INT32_MIN; // the host would trap here
+        remainder = 0;
+    }
+    else if (divisor != 0)
+    {
+        quotient = dividend / divisor;
+        remainder = dividend % divisor;
+    }
+    else
+    {
+        quotient = dividend < 0 ? 1 : -1;
+        remainder = dividend;
+    }
+}
+
+// PMULTW/PMADDW/PMSUBW (signed) and PMULTUW/PMADDUW (unsigned). accumulate: 0 = multiply,
+// 1 = add the product to HI:LO, -1 = subtract it. Returns rd: the two 64-bit results.
+template <typename Ctx>
+inline __m128i ps2_mmi_multiply_words(Ctx *ctx, __m128i rs, __m128i rt, bool isSigned, int accumulate)
+{
+    alignas(16) uint32_t rsWords[4];
+    alignas(16) uint32_t rtWords[4];
+    _mm_store_si128(reinterpret_cast<__m128i *>(rsWords), rs);
+    _mm_store_si128(reinterpret_cast<__m128i *>(rtWords), rt);
+    uint64_t *hi[2] = {&ctx->hi, &ctx->hi1};
+    uint64_t *lo[2] = {&ctx->lo, &ctx->lo1};
+    uint64_t results[2];
+    for (int lane = 0; lane < 2; ++lane)
+    {
+        const uint32_t a = rsWords[lane * 2];
+        const uint32_t b = rtWords[lane * 2];
+        const uint64_t product = isSigned
+                                     ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(a)) * static_cast<int32_t>(b))
+                                     : static_cast<uint64_t>(a) * b;
+        const uint64_t hiLo = Ps2HiLoToU64(*hi[lane], *lo[lane]);
+        results[lane] = accumulate > 0 ? hiLo + product : (accumulate < 0 ? hiLo - product : product);
+        ps2_set_hilo_from_u64(*hi[lane], *lo[lane], results[lane]);
+    }
+    return _mm_set_epi64x(static_cast<long long>(results[1]), static_cast<long long>(results[0]));
+}
+
+// Writes the eight 32-bit MMI halfword results: 0-1 to LO0, 2-3 to HI0, 4-5 to LO1, 6-7 to HI1.
+// Returns rd: words {LO0 w0, HI0 w0, LO1 w0, HI1 w0}.
+template <typename Ctx>
+inline __m128i ps2_mmi_store_halfword_results(Ctx *ctx, const uint32_t (&results)[8])
+{
+    uint64_t *targets[4] = {&ctx->lo, &ctx->hi, &ctx->lo1, &ctx->hi1};
+    for (int i = 0; i < 4; ++i)
+        *targets[i] = (static_cast<uint64_t>(results[i * 2 + 1]) << 32) | results[i * 2];
+    return _mm_set_epi32(static_cast<int>(results[6]), static_cast<int>(results[4]),
+                         static_cast<int>(results[2]), static_cast<int>(results[0]));
+}
+
+// PMULTH/PMADDH/PMSUBH: eight signed halfword products, each kept as its own 32-bit result.
+// accumulate works as in ps2_mmi_multiply_words, on the 32-bit word the product goes to.
+template <typename Ctx>
+inline __m128i ps2_mmi_multiply_halfwords(Ctx *ctx, __m128i rs, __m128i rt, int accumulate)
+{
+    alignas(16) int16_t rsHalves[8];
+    alignas(16) int16_t rtHalves[8];
+    _mm_store_si128(reinterpret_cast<__m128i *>(rsHalves), rs);
+    _mm_store_si128(reinterpret_cast<__m128i *>(rtHalves), rt);
+    const uint64_t current[4] = {ctx->lo, ctx->hi, ctx->lo1, ctx->hi1};
+    uint32_t results[8];
+    for (int i = 0; i < 8; ++i)
+    {
+        const uint32_t product = static_cast<uint32_t>(static_cast<int32_t>(rsHalves[i]) * rtHalves[i]);
+        const uint32_t word = static_cast<uint32_t>(current[i / 2] >> ((i % 2) * 32));
+        results[i] = accumulate > 0 ? word + product : (accumulate < 0 ? word - product : product);
+    }
+    return ps2_mmi_store_halfword_results(ctx, results);
+}
+
+// PHMADH/PHMSBH: for each halfword pair the first word gets p1 + p0 (PHMSBH: p1 - p0) and the second
+// word gets p1 (PHMSBH: ~p1), as the PS2 does. Returns rd: the four sums/differences.
+template <typename Ctx>
+inline __m128i ps2_mmi_horizontal_multiply_halfwords(Ctx *ctx, __m128i rs, __m128i rt, bool subtract)
+{
+    alignas(16) int16_t rsHalves[8];
+    alignas(16) int16_t rtHalves[8];
+    _mm_store_si128(reinterpret_cast<__m128i *>(rsHalves), rs);
+    _mm_store_si128(reinterpret_cast<__m128i *>(rtHalves), rt);
+    uint32_t results[8];
+    for (int pair = 0; pair < 4; ++pair)
+    {
+        const uint32_t even = static_cast<uint32_t>(static_cast<int32_t>(rsHalves[pair * 2]) * rtHalves[pair * 2]);
+        const uint32_t odd = static_cast<uint32_t>(static_cast<int32_t>(rsHalves[pair * 2 + 1]) * rtHalves[pair * 2 + 1]);
+        results[pair * 2] = subtract ? odd - even : odd + even;
+        results[pair * 2 + 1] = subtract ? ~odd : odd;
+    }
+    return ps2_mmi_store_halfword_results(ctx, results);
+}
+
+// PDIVW (signed) and PDIVUW (unsigned): rs/rt word 0 into HI0/LO0 and word 2 into HI1/LO1.
+// Quotient goes to LO and remainder to HI, both sign-extended; no rd.
+template <typename Ctx>
+inline void ps2_mmi_divide_words(Ctx *ctx, __m128i rs, __m128i rt, bool isSigned)
+{
+    alignas(16) uint32_t rsWords[4];
+    alignas(16) uint32_t rtWords[4];
+    _mm_store_si128(reinterpret_cast<__m128i *>(rsWords), rs);
+    _mm_store_si128(reinterpret_cast<__m128i *>(rtWords), rt);
+    uint64_t *hi[2] = {&ctx->hi, &ctx->hi1};
+    uint64_t *lo[2] = {&ctx->lo, &ctx->lo1};
+    for (int lane = 0; lane < 2; ++lane)
+    {
+        const uint32_t dividend = rsWords[lane * 2];
+        const uint32_t divisor = rtWords[lane * 2];
+        uint32_t quotient;
+        uint32_t remainder;
+        if (isSigned)
+        {
+            int32_t signedQuotient;
+            int32_t signedRemainder;
+            ps2_divide_s32(static_cast<int32_t>(dividend), static_cast<int32_t>(divisor), signedQuotient, signedRemainder);
+            quotient = static_cast<uint32_t>(signedQuotient);
+            remainder = static_cast<uint32_t>(signedRemainder);
+        }
+        else
+        {
+            quotient = divisor != 0 ? dividend / divisor : 0xFFFFFFFFu;
+            remainder = divisor != 0 ? dividend % divisor : dividend;
+        }
+        *lo[lane] = Ps2SignExt32ToU64(quotient);
+        *hi[lane] = Ps2SignExt32ToU64(remainder);
+    }
+}
+
+// PDIVBW: each signed rs word divided by rt's signed halfword 0. Quotients go to LO words 0-3 and
+// remainders to HI words 0-3; no rd.
+template <typename Ctx>
+inline void ps2_mmi_pdivbw(Ctx *ctx, __m128i rs, __m128i rt)
+{
+    alignas(16) int32_t rsWords[4];
+    _mm_store_si128(reinterpret_cast<__m128i *>(rsWords), rs);
+    const int32_t divisor = static_cast<int16_t>(_mm_cvtsi128_si32(rt));
+    uint32_t quotients[4];
+    uint32_t remainders[4];
+    for (int i = 0; i < 4; ++i)
+    {
+        int32_t quotient;
+        int32_t remainder;
+        ps2_divide_s32(rsWords[i], divisor, quotient, remainder);
+        quotients[i] = static_cast<uint32_t>(quotient);
+        remainders[i] = static_cast<uint32_t>(remainder);
+    }
+    ctx->lo = (static_cast<uint64_t>(quotients[1]) << 32) | quotients[0];
+    ctx->lo1 = (static_cast<uint64_t>(quotients[3]) << 32) | quotients[2];
+    ctx->hi = (static_cast<uint64_t>(remainders[1]) << 32) | remainders[0];
+    ctx->hi1 = (static_cast<uint64_t>(remainders[3]) << 32) | remainders[2];
+}
+
+#define PS2_PMULTW(ctx, rs, rt) ps2_mmi_multiply_words(ctx, rs, rt, true, 0)
+#define PS2_PMADDW(ctx, rs, rt) ps2_mmi_multiply_words(ctx, rs, rt, true, 1)
+#define PS2_PMSUBW(ctx, rs, rt) ps2_mmi_multiply_words(ctx, rs, rt, true, -1)
+#define PS2_PMULTUW(ctx, rs, rt) ps2_mmi_multiply_words(ctx, rs, rt, false, 0)
+#define PS2_PMADDUW(ctx, rs, rt) ps2_mmi_multiply_words(ctx, rs, rt, false, 1)
+#define PS2_PMULTH(ctx, rs, rt) ps2_mmi_multiply_halfwords(ctx, rs, rt, 0)
+#define PS2_PMADDH(ctx, rs, rt) ps2_mmi_multiply_halfwords(ctx, rs, rt, 1)
+#define PS2_PMSUBH(ctx, rs, rt) ps2_mmi_multiply_halfwords(ctx, rs, rt, -1)
+#define PS2_PHMADH(ctx, rs, rt) ps2_mmi_horizontal_multiply_halfwords(ctx, rs, rt, false)
+#define PS2_PHMSBH(ctx, rs, rt) ps2_mmi_horizontal_multiply_halfwords(ctx, rs, rt, true)
+#define PS2_PDIVW(ctx, rs, rt) ps2_mmi_divide_words(ctx, rs, rt, true)
+#define PS2_PDIVUW(ctx, rs, rt) ps2_mmi_divide_words(ctx, rs, rt, false)
+#define PS2_PDIVBW(ctx, rs, rt) ps2_mmi_pdivbw(ctx, rs, rt)
 
 // FPU (COP1) operations
 #define FPU_SET_ACC(ctx, res) (ctx->f_acc = res)
