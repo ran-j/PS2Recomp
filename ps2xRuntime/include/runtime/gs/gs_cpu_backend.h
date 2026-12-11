@@ -244,7 +244,7 @@ private:
     {
         int c0 = 0;
         int c1 = 0;
-        float frac = 0.0f;
+        int frac = 0; // the 4 fractional bits of the 12.4 coordinate
     };
 
     static PixelPipeline MakePixelPipeline(const GSDrawState &state);
