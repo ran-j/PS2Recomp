@@ -161,7 +161,7 @@ namespace ps2x::iop::detail
             cpu.yielded = true;
             return true;
         case 18:
-        case 19:
+        case 19: // ReleaseWaitThread / iReleaseWaitThread
         {
             const int id = static_cast<int>(cpu.gpr[4]);
             const auto it = m_threads.find(id);
@@ -170,13 +170,22 @@ namespace ps2x::iop::detail
                 setV0(-1);
                 return true;
             }
-            if (it->second.state == IopThreadState::Sleep ||
-                it->second.state == IopThreadState::Delay ||
-                it->second.state == IopThreadState::Semaphore ||
-                it->second.state == IopThreadState::EventFlag)
+            IopThread &thread = it->second;
+            if (thread.state != IopThreadState::Sleep &&
+                thread.state != IopThreadState::Delay &&
+                thread.state != IopThreadState::Semaphore &&
+                thread.state != IopThreadState::EventFlag)
             {
-                it->second.state = IopThreadState::Ready;
+                setV0(-416); // KE_NOT_WAIT
+                return true;
             }
+            thread.state = IopThreadState::Ready;
+            thread.waitId = 0;
+            thread.waitBits = 0;
+            thread.waitMode = 0;
+            thread.waitResultAddress = 0;
+            // The interrupted wait call returns KE_RELEASE_WAIT, so the thread cannot mistake it for success.
+            thread.cpu.gpr[2] = static_cast<uint32_t>(-418);
             setV0(0);
             return true;
         }
