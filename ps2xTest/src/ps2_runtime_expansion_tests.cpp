@@ -1723,7 +1723,7 @@ namespace ee_general_instructions
             checkAluImmRows(t, "addiu", [](uint32_t imm) { return encodeImmediate(OPCODE_ADDIU, 4, 3, imm); }, sext,
                             EE_PINNED(SET_GPR_S32(ctx, 3, (int32_t)ADD32(GPR_U32(ctx, 4), IMM));), 4, kAddiuRows);
             checkAluImmRows(t, "daddiu", [](uint32_t imm) { return encodeImmediate(OPCODE_DADDIU, 4, 3, imm); }, sext,
-                            EE_PINNED(SET_GPR_S64(ctx, 3, (int64_t)GPR_S64(ctx, 4) + (int64_t)(int32_t)IMM);), 4, kDaddiuRows);
+                            EE_PINNED(SET_GPR_U64(ctx, 3, GPR_U64(ctx, 4) + (uint64_t)(int64_t)(int32_t)IMM);), 4, kDaddiuRows);
             checkAluImmRows(t, "slti", [](uint32_t imm) { return encodeImmediate(OPCODE_SLTI, 4, 3, imm); }, sext,
                             EE_PINNED(SET_GPR_U64(ctx, 3, ((int64_t)GPR_S64(ctx, 4) < (int64_t)(int32_t)IMM) ? 1 : 0);), 4, kSltiRows);
             checkAluImmRows(t, "sltiu", [](uint32_t imm) { return encodeImmediate(OPCODE_SLTIU, 4, 3, imm); }, sext,
@@ -1898,7 +1898,7 @@ namespace ee_general_instructions
                 {kNegOne, kNegOne, false, minusTwo},
             };
             checkOverflowRows(t, "dadd", false, [](uint32_t) { return encodeSpecial(SPECIAL_DADD, 4, 5, 3); },
-                              EE_PINNED({ int64_t a = (int64_t)GPR_S64(ctx, 4); int64_t b = (int64_t)GPR_S64(ctx, 5); int64_t r = a + b; if (((a ^ b) >= 0) && ((a ^ r) < 0)) runtime->SignalException(ctx, EXCEPTION_INTEGER_OVERFLOW); else SET_GPR_S64(ctx, 3, r); }),
+                              EE_PINNED({ uint64_t a = GPR_U64(ctx, 4); uint64_t b = GPR_U64(ctx, 5); uint64_t r = a + b; if ((int64_t)((a ^ r) & (b ^ r)) < 0) runtime->SignalException(ctx, EXCEPTION_INTEGER_OVERFLOW); else SET_GPR_U64(ctx, 3, r); }),
                               dadd);
 
             const ExceptionRow daddi[] = {
@@ -1908,7 +1908,7 @@ namespace ee_general_instructions
                 {kOne, {0, 0, 0, 0xFFFF}, false, zero},
             };
             checkOverflowRows(t, "daddi", true, [](uint32_t imm) { return encodeImmediate(OPCODE_DADDI, 4, 3, imm); },
-                              EE_PINNED({ int64_t src = (int64_t)GPR_S64(ctx, 4); int64_t imm = (int64_t)(int32_t)IMM; int64_t res = src + imm; if (((src ^ imm) >= 0) && ((src ^ res) < 0)) runtime->SignalException(ctx, EXCEPTION_INTEGER_OVERFLOW); else SET_GPR_S64(ctx, 3, res); }),
+                              EE_PINNED({ uint64_t src = GPR_U64(ctx, 4); uint64_t imm = (uint64_t)(int64_t)(int32_t)IMM; uint64_t res = src + imm; if ((int64_t)((src ^ res) & (imm ^ res)) < 0) runtime->SignalException(ctx, EXCEPTION_INTEGER_OVERFLOW); else SET_GPR_U64(ctx, 3, res); }),
                               daddi);
 
             const ExceptionRow dsub[] = {
@@ -1918,7 +1918,7 @@ namespace ee_general_instructions
                 {kS32Min, kOne, false, {0x0000133A, 0x00001339, 0xFFFFFFFF, 0x7FFFFFFF}},
             };
             checkOverflowRows(t, "dsub", false, [](uint32_t) { return encodeSpecial(SPECIAL_DSUB, 4, 5, 3); },
-                              EE_PINNED({ int64_t a = (int64_t)GPR_S64(ctx, 4); int64_t b = (int64_t)GPR_S64(ctx, 5); int64_t r = a - b; if (((a ^ b) < 0) && ((a ^ r) < 0)) runtime->SignalException(ctx, EXCEPTION_INTEGER_OVERFLOW); else SET_GPR_S64(ctx, 3, r); }),
+                              EE_PINNED({ uint64_t a = GPR_U64(ctx, 4); uint64_t b = GPR_U64(ctx, 5); uint64_t r = a - b; if ((int64_t)((a ^ b) & (a ^ r)) < 0) runtime->SignalException(ctx, EXCEPTION_INTEGER_OVERFLOW); else SET_GPR_U64(ctx, 3, r); }),
                               dsub);
         });
 
