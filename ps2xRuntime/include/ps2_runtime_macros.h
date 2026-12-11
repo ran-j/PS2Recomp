@@ -384,6 +384,25 @@ inline __m128 ps2_vmul(__m128 a, __m128 b)
     return ps2_vfinish(a, b, _mm_mul_ps(a, b), Ps2VecOp::Mul);
 }
 
+// VMAX and VMINI compare the bit patterns as signed integers and reverse the order when both are negative, as
+// fp_max/fp_min in PCSX2's pcsx2/VUops.cpp do. That is sign and magnitude order: max(+0, -0) is +0, 0x7FFFFFFF
+// is above every other value, and the result is always one operand, bit for bit.
+inline __m128 ps2_vu_max(__m128 a, __m128 b)
+{
+    const __m128i ai = _mm_castps_si128(a);
+    const __m128i bi = _mm_castps_si128(b);
+    const __m128i bothNegative = _mm_srai_epi32(_mm_and_si128(ai, bi), 31);
+    return _mm_castsi128_ps(_mm_blendv_epi8(_mm_max_epi32(ai, bi), _mm_min_epi32(ai, bi), bothNegative));
+}
+
+inline __m128 ps2_vu_min(__m128 a, __m128 b)
+{
+    const __m128i ai = _mm_castps_si128(a);
+    const __m128i bi = _mm_castps_si128(b);
+    const __m128i bothNegative = _mm_srai_epi32(_mm_and_si128(ai, bi), 31);
+    return _mm_castsi128_ps(_mm_blendv_epi8(_mm_min_epi32(ai, bi), _mm_max_epi32(ai, bi), bothNegative));
+}
+
 // PS2 VU (Vector Unit) operations
 #define PS2_VADD(a, b) ps2_vadd((__m128)(a), (__m128)(b))
 #define PS2_VSUB(a, b) ps2_vsub((__m128)(a), (__m128)(b))
