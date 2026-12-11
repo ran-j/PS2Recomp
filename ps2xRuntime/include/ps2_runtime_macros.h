@@ -357,6 +357,34 @@ inline int32_t ps2_fcompare_key(float x)
     return ps2_forder_key(x);
 }
 
+// True when fs * ft is too large for a PS2 float, so MUL.S saturates it. The product of two floats is exact
+// in a double.
+inline bool ps2_fmul_overflows(float a, float b)
+{
+    const double limit = ps2_to_double(std::bit_cast<float>(PS2_FLOAT_MAX_BITS));
+    return std::fabs(ps2_to_double(a) * ps2_to_double(b)) > limit;
+}
+
+// MADD.S and MADDA.S compute ACC + fs * ft. A product that overflows is the result on its own, +-max with the
+// sign of the product, whatever ACC holds: ACC -max plus max * max gives +max, not 0. Checked against
+// ps2autotests tests/cpu/ee_fpu/muldiv.expected.
+inline float ps2_fmadd(float acc, float a, float b)
+{
+    const float product = ps2_fmul(a, b);
+    if (!ps2_fnormal(product) && ps2_fmul_overflows(a, b))
+        return product;
+    return ps2_fadd(acc, product);
+}
+
+// MSUB.S and MSUBA.S compute ACC - fs * ft, with the same rule: an overflowing product gives -+max.
+inline float ps2_fmsub(float acc, float a, float b)
+{
+    const float product = ps2_fmul(a, b);
+    if (!ps2_fnormal(product) && ps2_fmul_overflows(a, b))
+        return std::bit_cast<float>(std::bit_cast<uint32_t>(product) ^ PS2_FLOAT_SIGN_MASK);
+    return ps2_fsub(acc, product);
+}
+
 enum class Ps2VecOp
 {
     Add,
@@ -959,6 +987,8 @@ inline void ps2_pmthl_lw(Ctx *ctx, __m128i value)
 #define FPU_NEG_S(a) (-(float)(a))
 #define FPU_MAX_S(a, b) ps2_fmax((float)(a), (float)(b))
 #define FPU_MIN_S(a, b) ps2_fmin((float)(a), (float)(b))
+#define FPU_MADD_S(acc, a, b) ps2_fmadd((float)(acc), (float)(a), (float)(b))
+#define FPU_MSUB_S(acc, a, b) ps2_fmsub((float)(acc), (float)(a), (float)(b))
 #define FPU_ROUND_L_S(a) ((int64_t)roundf((float)(a)))
 #define FPU_TRUNC_L_S(a) ((int64_t)(float)(a))
 #define FPU_CEIL_L_S(a) ((int64_t)ceilf((float)(a)))

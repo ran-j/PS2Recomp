@@ -86,13 +86,13 @@ namespace ps2recomp
             case COP1_S_MULA:
                 return fmt::format("FPU_SET_ACC(ctx, FPU_MUL_S(ctx->f[{}], ctx->f[{}]));", fs, ft);
             case COP1_S_MADD:
-                return fmt::format("ctx->f[{}] = FPU_ADD_S(ctx->f_acc, FPU_MUL_S(ctx->f[{}], ctx->f[{}]));", fd, fs, ft);
+                return fmt::format("ctx->f[{}] = FPU_MADD_S(ctx->f_acc, ctx->f[{}], ctx->f[{}]);", fd, fs, ft);
             case COP1_S_MSUB:
-                return fmt::format("ctx->f[{}] = FPU_SUB_S(ctx->f_acc, FPU_MUL_S(ctx->f[{}], ctx->f[{}]));", fd, fs, ft);
+                return fmt::format("ctx->f[{}] = FPU_MSUB_S(ctx->f_acc, ctx->f[{}], ctx->f[{}]);", fd, fs, ft);
             case COP1_S_MADDA:
-                return fmt::format("FPU_SET_ACC(ctx, FPU_ADD_S(ctx->f_acc, FPU_MUL_S(ctx->f[{}], ctx->f[{}])));", fs, ft);
+                return fmt::format("FPU_SET_ACC(ctx, FPU_MADD_S(ctx->f_acc, ctx->f[{}], ctx->f[{}]));", fs, ft);
             case COP1_S_MSUBA:
-                return fmt::format("FPU_SET_ACC(ctx, FPU_SUB_S(ctx->f_acc, FPU_MUL_S(ctx->f[{}], ctx->f[{}])));", fs, ft);
+                return fmt::format("FPU_SET_ACC(ctx, FPU_MSUB_S(ctx->f_acc, ctx->f[{}], ctx->f[{}]));", fs, ft);
             case COP1_S_MAX:
                 return fmt::format("ctx->f[{}] = FPU_MAX_S(ctx->f[{}], ctx->f[{}]);", fd, fs, ft);
             case COP1_S_MIN:
