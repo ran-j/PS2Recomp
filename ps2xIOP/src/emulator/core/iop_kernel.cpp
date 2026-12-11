@@ -381,9 +381,27 @@ namespace ps2x::iop::detail
             setV0(semaphore.id);
             return true;
         }
-        case 5:
-            setV0(m_semaphores.erase(static_cast<int>(cpu.gpr[4])) != 0u ? 0 : -1);
+        case 5: // DeleteSema
+        {
+            const int id = static_cast<int>(cpu.gpr[4]);
+            if (m_semaphores.erase(id) == 0u)
+            {
+                setV0(-1);
+                return true;
+            }
+            // Threads still waiting would never wake up; their WaitSema returns KE_WAIT_DELETE (-425).
+            for (auto &[threadId, thread] : m_threads)
+            {
+                if (thread.state == IopThreadState::Semaphore && thread.waitId == id)
+                {
+                    thread.state = IopThreadState::Ready;
+                    thread.waitId = 0;
+                    thread.cpu.gpr[2] = static_cast<uint32_t>(-425);
+                }
+            }
+            setV0(0);
             return true;
+        }
         case 6:
         case 7:
         {
@@ -596,7 +614,7 @@ namespace ps2x::iop::detail
                 {
                     thread.state = IopThreadState::Ready;
                     thread.waitId = 0;
-                    thread.cpu.gpr[2] = static_cast<uint32_t>(-1);
+                    thread.cpu.gpr[2] = static_cast<uint32_t>(-425); // KE_WAIT_DELETE
                 }
             }
             setV0(0);
