@@ -560,6 +560,54 @@ namespace
                expect(executor.lastGp == 0x89AB0u, "timer callback lost the registering module GP") &&
                expect(timrman.nextEventCycle(1000u) == 300u, "timer callback return did not rearm compare");
     }
+
+    bool testTimrmanPeriodCountsFromTheMatch()
+    {
+        // A root counter in compare-reset mode restarts at the compare match, in hardware; the
+        // interrupt handler runs later, but the next period still counts from the match.
+        IopTimrman timrman;
+        timrman.reset();
+        IopCpuState cpu{};
+        cpu.gpr[4] = 1u; // SYSCLK
+        cpu.gpr[5] = 32u;
+        cpu.gpr[6] = 1u;
+        if (!expect(timrman.dispatchImport(4u, cpu, 100u), "AllocHardTimer was not handled"))
+            return false;
+        const uint32_t timerId = cpu.gpr[2];
+        cpu = {};
+        cpu.gpr[4] = timerId;
+        cpu.gpr[5] = 100u;
+        cpu.gpr[6] = 0x12340u;
+        if (!expect(timrman.dispatchImport(20u, cpu, 100u), "SetTimerHandler was not handled"))
+            return false;
+        cpu = {};
+        cpu.gpr[4] = timerId;
+        cpu.gpr[5] = 1u;
+        cpu.gpr[7] = 1u;
+        if (!expect(timrman.dispatchImport(22u, cpu, 100u), "SetupHardTimer was not handled"))
+            return false;
+        cpu = {};
+        cpu.gpr[4] = timerId;
+        if (!expect(timrman.dispatchImport(23u, cpu, 100u), "StartHardTimer was not handled") ||
+            !expect(timrman.nextEventCycle(1000u) == 200u, "timer compare was scheduled at the wrong cycle"))
+            return false;
+
+        RecordingExecutor executor;
+        executor.callbackResult = 100u;
+        timrman.serviceDue(230u, executor); // serviced 30 cycles after the match at 200
+        if (!expect(executor.calls == 1u, "timer callback did not run") ||
+            !expect(timrman.nextEventCycle(1000u) == 300u,
+                    "the next period must count from the match, not from the late service"))
+            return false;
+        timrman.serviceDue(399u, executor); // 99 cycles late: still within one period
+        if (!expect(executor.calls == 2u, "second timer callback did not run") ||
+            !expect(timrman.nextEventCycle(1000u) == 400u, "a late service must not shift the timer"))
+            return false;
+        timrman.serviceDue(650u, executor); // a whole period late or more: restart from the service
+        return expect(executor.calls == 3u, "third timer callback did not run") &&
+               expect(timrman.nextEventCycle(1000u) == 750u,
+                      "a service more than a period late should restart the counter from now");
+    }
 }
 
 namespace
@@ -909,7 +957,8 @@ namespace
 int main()
 {
     if (!testLoadcoreRebootLibraryMode() || !testCdvdSpecialControl() || !testCdvdReadClock() || !testCdvdSearchFile() ||
-        !testTimrmanPeriodicCallback() || !testSio2MemoryCard() || !testSliceEndDoesNotHandTheCpuToAnEqualPriorityThread() ||
+        !testTimrmanPeriodicCallback() || !testTimrmanPeriodCountsFromTheMatch() || !testSio2MemoryCard() ||
+        !testSliceEndDoesNotHandTheCpuToAnEqualPriorityThread() ||
         !testSliceEndInsideCpuSuspendIntrResumesSameThread() || !testSpu2AutoDmaCompletesAtPlaybackRate() ||
         !testDmacmanDrivesSio2Dma() || !testSio2DualShock2() || !testSifGetOtherData() || !testUnalignedLoadPair() ||
         !testRpcServerKeepsItsThreadPriority() || !testDeleteThreadOnlyDeletesDormantThreads() || !testModuleStartArgumentsBuildArgv() ||
