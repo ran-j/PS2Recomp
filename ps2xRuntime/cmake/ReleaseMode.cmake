@@ -12,7 +12,6 @@ function(EnableFastReleaseMode TargetName)
                 /O2 # speed
                 /Ob2 # inline aggressively
                 /Oi # intrinsics
-                /GL # whole program opt
                 /Gy # function-level linking
                 /Gw # global data in COMDAT
                 /GF # string pooling
@@ -28,15 +27,20 @@ function(EnableFastReleaseMode TargetName)
         if(TARGET ${TargetName})
             target_link_options(${TargetName} PRIVATE
                 $<$<CONFIG:Release>:
-                    /LTCG # link-time code generation
                     /OPT:REF # remove unreferenced
                     /OPT:ICF # fold identical COMDATs
                 >
             )
         endif()
+
+        if(PS2X_ENABLE_LTO)
+            target_compile_options(${TargetName} PRIVATE $<$<CONFIG:Release>:/GL>) # whole program opt
+            target_link_options(${TargetName} PRIVATE $<$<CONFIG:Release>:/LTCG>) # link-time code generation
+        endif()
     endif()
 
-    # ThinLTO over thousands of generated functions needs many GB per link; iteration builds turn it off.
+    # LTO over thousands of generated functions needs many GB and can take hours per link
+    # (MSVC /GL + /LTCG, Clang ThinLTO); iteration builds turn it off with -DPS2X_ENABLE_LTO=OFF.
     if(NOT PS2X_ENABLE_LTO)
         return()
     endif()
