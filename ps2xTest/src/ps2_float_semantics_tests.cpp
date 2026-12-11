@@ -1053,6 +1053,57 @@ void register_ps2_float_semantics_tests()
             t.IsTrue(code.find("executeVU0Microprogram(rdram, ctx, 0x100)") != std::string::npos,
                      "vcallms should start the microprogram at 0x100: " + code);
         });
+
+        tc.Run("VU0 integer ops to vi0 leave vi0 zero", [](TestCase &t)
+        {
+            // ps2autotests tests/cpu/vu0_macro/integer.expected: every "-> $0" row reads back 0000.
+            const uint32_t words[] = {
+                vuSpecial1(VU0_S1_VIADD, 0, 3, 2, 0),
+                vuSpecial1(VU0_S1_VISUB, 0, 3, 2, 0),
+                vuSpecial1(VU0_S1_VIAND, 0, 3, 2, 0),
+                vuSpecial1(VU0_S1_VIOR, 0, 3, 2, 0),
+                vuSpecial1(VU0_S1_VIADDI, 0, 0, 2, 3),
+            };
+            for (const uint32_t word : words)
+            {
+                const std::string code = emitCop2(word);
+                t.IsTrue(statementsOf(code).empty(), "a write to vi0 should emit no statements: " + code);
+            }
+        });
+
+        tc.Run("CTC2 to STATUS, CMSAR0 and CMSAR1 keeps only the writable bits", [](TestCase &t)
+        {
+            // ps2autotests tests/cpu/vu0_macro/transfer.expected: after ctc2 -1, cfc2 reads back
+            // 00000fc0 from vi16 (STATUS), 0000ffff from vi27 (CMSAR0) and 0000ffff from vi31 (CMSAR1).
+            // pcsx2/VU0.cpp keeps the low six STATUS bits, which the VU sets itself: (old & 0x3F) | (rt & 0xFC0).
+            R5900Context context;
+            R5900Context *ctx = &context;
+            ctx->r[4] = _mm_set1_epi32(-1);
+            ctx->vu0_status = 0x0025u;
+
+            RUN_EMITTED_VU_CODE(t, emitCop2(cop2Move(COP2_CTC2, 4, VU0_CR_STATUS)),
+                ctx->vu0_status = static_cast<uint16_t>((ctx->vu0_status & 0x003Fu) | (GPR_U32(ctx, 4) & 0x0FC0u)););
+            RUN_EMITTED_VU_CODE(t, emitCop2(cop2Move(COP2_CFC2, 5, VU0_CR_STATUS)),
+                SET_GPR_U32(ctx, 5, ctx->vu0_status););
+            t.Equals(GPR_U32(ctx, 5), 0x00000FE5u, "ctc2 -> vi16 should keep the VU-set low bits and the writable sticky bits");
+
+            ctx->vu0_status = 0u;
+            RUN_EMITTED_VU_CODE(t, emitCop2(cop2Move(COP2_CTC2, 4, VU0_CR_STATUS)),
+                ctx->vu0_status = static_cast<uint16_t>((ctx->vu0_status & 0x003Fu) | (GPR_U32(ctx, 4) & 0x0FC0u)););
+            t.Equals(static_cast<uint32_t>(ctx->vu0_status), 0x00000FC0u, "ctc2 -1 -> vi16");
+
+            RUN_EMITTED_VU_CODE(t, emitCop2(cop2Move(COP2_CTC2, 4, VU0_CR_CMSAR0)),
+                ctx->vu0_cmsar0 = GPR_U32(ctx, 4) & 0xFFFFu;);
+            RUN_EMITTED_VU_CODE(t, emitCop2(cop2Move(COP2_CFC2, 5, VU0_CR_CMSAR0)),
+                SET_GPR_U32(ctx, 5, ctx->vu0_cmsar0););
+            t.Equals(GPR_U32(ctx, 5), 0x0000FFFFu, "ctc2 -> vi27");
+
+            RUN_EMITTED_VU_CODE(t, emitCop2(cop2Move(COP2_CTC2, 4, VU0_CR_CMSAR1)),
+                ctx->vu0_cmsar1 = GPR_U32(ctx, 4) & 0xFFFFu;);
+            RUN_EMITTED_VU_CODE(t, emitCop2(cop2Move(COP2_CFC2, 5, VU0_CR_CMSAR1)),
+                SET_GPR_U32(ctx, 5, ctx->vu0_cmsar1););
+            t.Equals(GPR_U32(ctx, 5), 0x0000FFFFu, "ctc2 -> vi31");
+        });
     });
 
     MiniTest::Case("PS2FloatSemantics", [](TestCase &tc)
