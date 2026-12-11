@@ -311,6 +311,21 @@ inline float ps2_frsqrt(float a, float b)
     return ps2_fall_normal(a, b, r) ? r : ps2_frsqrt_slow(a, b);
 }
 
+// CVT.S.W rounds toward zero: an integer with more than 24 significant bits loses its low bits instead of
+// rounding to the nearest float (0x7FFFFFFF gives 0x4EFFFFFF, not 2^31). Checked against ps2autotests
+// tests/cpu/ee_fpu/convert.expected.
+inline float ps2_cvt_s_w(int32_t value)
+{
+    // Every integer below 2^24 in magnitude is exact as a float.
+    if (static_cast<uint32_t>(value) + 0x01000000u <= 0x02000000u)
+        return static_cast<float>(value);
+    uint32_t magnitude = value < 0 ? 0u - static_cast<uint32_t>(value) : static_cast<uint32_t>(value);
+    const int dropped = std::bit_width(magnitude) - 24;
+    magnitude &= ~((1u << dropped) - 1u);
+    const float truncated = static_cast<float>(magnitude);
+    return value < 0 ? -truncated : truncated;
+}
+
 enum class Ps2VecOp
 {
     Add,
@@ -919,7 +934,7 @@ inline void ps2_pmthl_lw(Ctx *ctx, __m128i value)
 #define FPU_TRUNC_W_S(a) ((int32_t)(float)(a))
 #define FPU_CEIL_W_S(a) ((int32_t)ceilf((float)(a)))
 #define FPU_FLOOR_W_S(a) ((int32_t)floorf((float)(a)))
-#define FPU_CVT_S_W(a) ((float)(int32_t)(a))
+#define FPU_CVT_S_W(a) ps2_cvt_s_w((int32_t)(a))
 #define FPU_CVT_S_L(a) ((float)(int64_t)(a))
 #define FPU_CVT_W_S(a) ((int32_t)nearbyintf((float)(a)))
 #define FPU_CVT_L_S(a) ((int64_t)(float)(a))

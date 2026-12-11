@@ -75,6 +75,13 @@ namespace ps2x::iop::detail
                 setV0(-1);
                 return true;
             }
+            // Only a dormant thread can be deleted; freeing a live thread's stack (or the running thread
+            // itself) would leave it running on freed memory.
+            if (it->second.state != IopThreadState::Dormant)
+            {
+                setV0(-414); // KE_NOT_DORMANT
+                return true;
+            }
             if (it->second.stackBase != 0u)
                 (void)m_memory.freeAllocation(it->second.stackBase);
             m_threads.erase(it);
