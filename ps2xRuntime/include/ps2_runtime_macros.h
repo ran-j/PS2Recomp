@@ -730,8 +730,9 @@ inline __m128i ps2_psubsw(__m128i a, __m128i b)
 #define PS2_PCEQB(a, b) _mm_cmpeq_epi8((__m128i)(a), (__m128i)(b))
 
 // Packed Absolute (PABS)
-#define PS2_PABSW(a) _mm_abs_epi32((__m128i)(a))
-#define PS2_PABSH(a) _mm_abs_epi16((__m128i)(a))
+// The EE clamps |0x80000000| to 0x7FFFFFFF and |0x8000| to 0x7FFF; _mm_abs_* leaves those lanes unchanged.
+#define PS2_PABSW(a) _mm_min_epu32(_mm_abs_epi32((__m128i)(a)), _mm_set1_epi32(0x7FFFFFFF))
+#define PS2_PABSH(a) _mm_min_epu16(_mm_abs_epi16((__m128i)(a)), _mm_set1_epi16(0x7FFF))
 #define PS2_PABSB(a) _mm_abs_epi8((__m128i)(a))
 
 // Packed Pack (PPAC) - Packs larger elements into smaller ones
@@ -788,51 +789,43 @@ inline __m128i ps2_ppacb(__m128i rs, __m128i rt)
 #define PS2_PMADDW(a, b) _mm_add_epi32(_mm_mullo_epi32(_mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(1, 0, 3, 2)), _mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(1, 0, 3, 2))), _mm_mullo_epi32(_mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0))))
 
 // Packed Variable Shifts
-#define PS2_PSLLVW(a, b) _mm_custom_sllv_epi32((__m128i)(a), (__m128i)(b))
-#define PS2_PSRLVW(a, b) _mm_custom_srlv_epi32((__m128i)(a), (__m128i)(b))
-#define PS2_PSRAVW(a, b) _mm_custom_srav_epi32((__m128i)(a), (__m128i)(b))
+// rd = value shifted by count; on the EE value is rt and count is rs.
+// Only words 0 and 2 are used: each is shifted by the same word of count (& 31) and the
+// 32-bit result is sign-extended to fill doubleword 0 or 1. Words 1 and 3 of both inputs are ignored.
+#define PS2_PSLLVW(value, count) ps2_psllvw((__m128i)(value), (__m128i)(count))
+#define PS2_PSRLVW(value, count) ps2_psrlvw((__m128i)(value), (__m128i)(count))
+#define PS2_PSRAVW(value, count) ps2_psravw((__m128i)(value), (__m128i)(count))
 
-inline __m128i _mm_custom_sllv_epi32(__m128i a, __m128i count)
+inline __m128i ps2_pvshift_result(int32_t low, int32_t high)
 {
-    alignas(16) int32_t a_arr[4];
-    alignas(16) int32_t count_arr[4];
-    alignas(16) int32_t result[4];
-
-    std::memcpy(a_arr, &a, sizeof(a));
-    std::memcpy(count_arr, &count, sizeof(count));
-
-    for (int i = 0; i < 4; i++)
-    {
-        result[i] = a_arr[i] << (count_arr[i] & 0x1F);
-    }
-
-    __m128i out;
-    std::memcpy(&out, result, sizeof(out));
-    return out;
+    return _mm_set_epi64x(static_cast<int64_t>(high), static_cast<int64_t>(low));
 }
 
-inline __m128i _mm_custom_srlv_epi32(__m128i a, __m128i count)
+inline __m128i ps2_psllvw(__m128i value, __m128i count)
 {
-    int32_t a_arr[4], count_arr[4], result[4];
-    _mm_storeu_si128((__m128i *)a_arr, a);
-    _mm_storeu_si128((__m128i *)count_arr, count);
-    for (int i = 0; i < 4; i++)
-    {
-        result[i] = (uint32_t)a_arr[i] >> (count_arr[i] & 0x1F);
-    }
-    return _mm_loadu_si128((__m128i *)result);
+    alignas(16) uint32_t v[4];
+    alignas(16) uint32_t c[4];
+    _mm_store_si128(reinterpret_cast<__m128i *>(v), value);
+    _mm_store_si128(reinterpret_cast<__m128i *>(c), count);
+    return ps2_pvshift_result(static_cast<int32_t>(v[0] << (c[0] & 0x1F)), static_cast<int32_t>(v[2] << (c[2] & 0x1F)));
 }
 
-inline __m128i _mm_custom_srav_epi32(__m128i a, __m128i count)
+inline __m128i ps2_psrlvw(__m128i value, __m128i count)
 {
-    int32_t a_arr[4], count_arr[4], result[4];
-    _mm_storeu_si128((__m128i *)a_arr, a);
-    _mm_storeu_si128((__m128i *)count_arr, count);
-    for (int i = 0; i < 4; i++)
-    {
-        result[i] = a_arr[i] >> (count_arr[i] & 0x1F);
-    }
-    return _mm_loadu_si128((__m128i *)result);
+    alignas(16) uint32_t v[4];
+    alignas(16) uint32_t c[4];
+    _mm_store_si128(reinterpret_cast<__m128i *>(v), value);
+    _mm_store_si128(reinterpret_cast<__m128i *>(c), count);
+    return ps2_pvshift_result(static_cast<int32_t>(v[0] >> (c[0] & 0x1F)), static_cast<int32_t>(v[2] >> (c[2] & 0x1F)));
+}
+
+inline __m128i ps2_psravw(__m128i value, __m128i count)
+{
+    alignas(16) int32_t v[4];
+    alignas(16) uint32_t c[4];
+    _mm_store_si128(reinterpret_cast<__m128i *>(v), value);
+    _mm_store_si128(reinterpret_cast<__m128i *>(c), count);
+    return ps2_pvshift_result(v[0] >> (c[0] & 0x1F), v[2] >> (c[2] & 0x1F));
 }
 
 // PMFHL function implementations
