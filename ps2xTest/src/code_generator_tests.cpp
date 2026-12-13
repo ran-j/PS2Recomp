@@ -535,6 +535,65 @@ void register_code_generator_tests()
         t.IsTrue(generated.find("goto label_2004;") != std::string::npos, "branch to delay slot should use goto");
     });
 
+    tc.Run("a branch whose delay slot was not decoded warns once, naming the function and branch", [](TestCase &t) {
+        Function func;
+        func.name = "slot_not_decoded";
+        func.start = 0x2100;
+        func.end = 0x2108;
+        func.isRecompiled = true;
+        func.isStub = false;
+
+        // The branch is the function's last word, so its delay slot (0x2108) was never decoded.
+        const std::vector<Instruction> instructions = {
+            makeNop(0x2100),
+            makeBranch(0x2104, static_cast<uint32_t>(-2)), // target = 0x2100
+        };
+
+        CodeGenerator withoutReporter({}, {});
+        const std::string unreported = withoutReporter.generateFunction(func, instructions, false);
+
+        RecompilerReporter reporter;
+        CodeGenerator gen({}, {});
+        gen.setReporter(&reporter);
+        const std::string generated = gen.generateFunction(func, instructions, false);
+        printGeneratedCode("a branch whose delay slot was not decoded warns once", generated);
+
+        std::ostringstream summary;
+        reporter.printSummary(summary);
+        const std::string text = summary.str();
+        t.IsTrue(text.find("Warnings: 1,") != std::string::npos,
+                 "exactly one warning expected:\n" + text);
+        t.IsTrue(text.find("function=slot_not_decoded addr=0x2104") != std::string::npos,
+                 "the warning should name the function and the branch address:\n" + text);
+        t.IsTrue(generated == unreported, "reporting must not change the generated code");
+    });
+
+    tc.Run("a branch whose delay slot was decoded does not warn", [](TestCase &t) {
+        Function func;
+        func.name = "slot_decoded";
+        func.start = 0x2200;
+        func.end = 0x220C;
+        func.isRecompiled = true;
+        func.isStub = false;
+
+        const std::vector<Instruction> instructions = {
+            makeNop(0x2200),
+            makeBranch(0x2204, static_cast<uint32_t>(-2)), // target = 0x2200
+            makeNop(0x2208),                                // decoded delay slot
+        };
+
+        RecompilerReporter reporter;
+        CodeGenerator gen({}, {});
+        gen.setReporter(&reporter);
+        gen.generateFunction(func, instructions, false);
+
+        std::ostringstream summary;
+        reporter.printSummary(summary);
+        const std::string text = summary.str();
+        t.IsTrue(text.find("Warnings: 0,") != std::string::npos,
+                 "a decoded delay slot should not warn:\n" + text);
+    });
+
     tc.Run("control-flow analysis keeps same-function JAL target internal and promotes only the return pc", [](TestCase &t) {
         Function func;
         func.name = "same_function_call";

@@ -145,6 +145,14 @@ namespace ps2recomp
                     {
                         syntheticDelaySlot = makeSyntheticDelaySlot(inst.address + 4u);
                         delaySlot = &syntheticDelaySlot;
+                        if (cg.m_reporter)
+                        {
+                            cg.m_reporter->warningAt(
+                                "codegen",
+                                function.name,
+                                inst.address,
+                                "delay slot was not decoded; emitting a synthetic NOP in its place");
+                        }
                     }
 
                     if (hasDecodedDelaySlot && internalTargets.contains(delaySlot->address))
