@@ -2392,9 +2392,9 @@ namespace
         case GS_PSM_CT24:
         case GS_PSM_Z24:
         {
-            uint32_t value;
-            std::memcpy(&value, pixel, sizeof(value));
-            return value & 0x00FFFFFFu;
+            return static_cast<uint32_t>(pixel[0]) |
+                (static_cast<uint32_t>(pixel[1]) << 8) |
+                (static_cast<uint32_t>(pixel[2]) << 16);
         }
         case GS_PSM_CT16:
         case GS_PSM_CT16S:
@@ -2421,10 +2421,9 @@ namespace
         case GS_PSM_CT24:
         case GS_PSM_Z24:
         {
-            uint32_t old;
-            std::memcpy(&old, pixel, sizeof(old));
-            value = (old & 0xFF000000u) | (value & 0x00FFFFFFu);
-            std::memcpy(pixel, &value, sizeof(value));
+            pixel[0] = static_cast<uint8_t>(value & 0xFFu);
+            pixel[1] = static_cast<uint8_t>((value >> 8) & 0xFFu);
+            pixel[2] = static_cast<uint8_t>((value >> 16) & 0xFFu);
             break;
         }
         case GS_PSM_CT16:
