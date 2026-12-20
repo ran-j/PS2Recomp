@@ -441,6 +441,70 @@ namespace
                expect(kernel.threadCount() == 0u, "the deleted thread should be gone");
     }
 
+    bool testDeletingAWaitObjectWakesItsWaiters()
+    {
+        // ps2autotests kernel/iop/eventflag/delete: a WaitEventFlag ended by DeleteEventFlag returns
+        // KE_WAIT_DELETE (-425). DeleteSema must end WaitSema the same way instead of leaving it blocked.
+        IopMemory memory;
+        IopKernel kernel(memory);
+        kernel.reset();
+
+        constexpr uint32_t semaphoreDescriptor = 0x3100u;
+        memory.write32(semaphoreDescriptor + 0u, 0u);
+        memory.write32(semaphoreDescriptor + 4u, 0u);
+        memory.write32(semaphoreDescriptor + 8u, 0u); // initial count
+        memory.write32(semaphoreDescriptor + 12u, 1u);
+        IopCpuState create{};
+        create.gpr[4] = semaphoreDescriptor;
+        if (!expect(kernel.dispatchSemaphoreImport(4u, create), "CreateSema was not handled"))
+            return false;
+        const int semaphore = static_cast<int>(create.gpr[2]);
+        const int eventFlag = kernel.createInternalEventFlag(0u, 0u, 0u);
+
+        const int semaphoreWaiter = startTestThread(kernel, memory, 0x3000u, 0x10000u, 20u);
+        const int eventWaiter = startTestThread(kernel, memory, 0x3040u, 0x20000u, 21u);
+
+        IopThread *running = kernel.beginNextReady(0u);
+        if (!expect(running != nullptr && running->id == semaphoreWaiter, "the semaphore waiter should run first"))
+            return false;
+        IopThread &semaphoreThread = *running;
+        semaphoreThread.cpu.gpr[4] = static_cast<uint32_t>(semaphore);
+        if (!expect(kernel.dispatchSemaphoreImport(8u, semaphoreThread.cpu), "WaitSema was not handled"))
+            return false;
+        kernel.endTimeslice(semaphoreThread, kThreadReturnSentinel);
+
+        running = kernel.beginNextReady(1u);
+        if (!expect(running != nullptr && running->id == eventWaiter, "the event flag waiter should run next"))
+            return false;
+        IopThread &eventThread = *running;
+        eventThread.cpu.gpr[4] = static_cast<uint32_t>(eventFlag);
+        eventThread.cpu.gpr[5] = 1u;
+        eventThread.cpu.gpr[6] = 0u;
+        eventThread.cpu.gpr[7] = 0u;
+        if (!expect(kernel.dispatchEventImport(10u, eventThread.cpu), "WaitEventFlag was not handled"))
+            return false;
+        kernel.endTimeslice(eventThread, kThreadReturnSentinel);
+
+        IopCpuState deleteCall{};
+        deleteCall.gpr[4] = static_cast<uint32_t>(semaphore);
+        if (!expect(kernel.dispatchSemaphoreImport(5u, deleteCall), "DeleteSema was not handled") ||
+            !expect(deleteCall.gpr[2] == 0u, "DeleteSema should succeed") ||
+            !expect(static_cast<int32_t>(semaphoreThread.cpu.gpr[2]) == -425,
+                    "WaitSema ended by DeleteSema should return KE_WAIT_DELETE"))
+            return false;
+
+        deleteCall = {};
+        deleteCall.gpr[4] = static_cast<uint32_t>(eventFlag);
+        if (!expect(kernel.dispatchEventImport(5u, deleteCall), "DeleteEventFlag was not handled") ||
+            !expect(static_cast<int32_t>(eventThread.cpu.gpr[2]) == -425,
+                    "WaitEventFlag ended by DeleteEventFlag should return KE_WAIT_DELETE"))
+            return false;
+
+        running = kernel.beginNextReady(2u);
+        return expect(running != nullptr && running->id == semaphoreWaiter,
+                      "the thread that waited on the deleted semaphore should run again");
+    }
+
     bool testRpcServerKeepsItsThreadPriority()
     {
         // An RPC handler stands in for its server thread, so the emulator must know that thread's
@@ -961,7 +1025,7 @@ int main()
         !testSliceEndDoesNotHandTheCpuToAnEqualPriorityThread() ||
         !testSliceEndInsideCpuSuspendIntrResumesSameThread() || !testSpu2AutoDmaCompletesAtPlaybackRate() ||
         !testDmacmanDrivesSio2Dma() || !testSio2DualShock2() || !testSifGetOtherData() || !testUnalignedLoadPair() ||
-        !testRpcServerKeepsItsThreadPriority() || !testDeleteThreadOnlyDeletesDormantThreads() || !testModuleStartArgumentsBuildArgv() ||
+        !testRpcServerKeepsItsThreadPriority() || !testDeletingAWaitObjectWakesItsWaiters() || !testDeleteThreadOnlyDeletesDormantThreads() || !testModuleStartArgumentsBuildArgv() ||
         !testPrintfAndSprintfExpandArguments() || !testLookCtypeTableClassifiesCharacters())
         return 1;
     std::cout << "ps2xIOP import tests passed\n";
