@@ -184,6 +184,44 @@ void register_ps2_runtime_io_tests()
         });
 #endif
 
+        tc.Run("libc fseek sign-extends negative guest offsets", [](TestCase &t)
+        {
+            TestContext test;
+            const auto path = test.paths.base / "seek.bin";
+            std::ofstream(path, std::ios::binary) << "ABCD";
+            auto *ram = test.rdram.data();
+            auto &ctx = test.ctx;
+            writeGuestString(ram, GUEST_STRING_AREA_START, path.string());
+            writeGuestString(ram, GUEST_BUFFER_AREA_START, "rb");
+            setRegU32(ctx, 4, GUEST_STRING_AREA_START);
+            setRegU32(ctx, 5, GUEST_BUFFER_AREA_START);
+            ps2_stubs::fopen(ram, &ctx, &test.runtime);
+            const uint32_t handle = getRegU32(&ctx, 2);
+            if (!handle)
+            {
+                t.Fail("fopen should open the test file");
+                return;
+            }
+
+            setRegU32(ctx, 4, handle);
+            setRegU32(ctx, 5, 0xFFFFFFFFu); // Guest long: -1
+            setRegU32(ctx, 6, PS2_FIO_SEEK_END);
+            ps2_stubs::fseek(ram, &ctx, &test.runtime);
+            t.Equals(getRegS32(&ctx, 2), 0, "fseek should succeed");
+
+            // Seeking past EOF may also succeed, so check the byte at the new position.
+            setRegU32(ctx, 4, GUEST_BUFFER_AREA_START);
+            setRegU32(ctx, 5, 1u);
+            setRegU32(ctx, 6, 1u);
+            setRegU32(ctx, 7, handle);
+            ps2_stubs::fread(ram, &ctx, &test.runtime);
+            t.Equals(getRegU32(&ctx, 2), 1u, "fread should read one byte, not hit EOF");
+            t.Equals(ram[GUEST_BUFFER_AREA_START], 'D', "fseek(-1, SEEK_END) should land on the last byte");
+
+            setRegU32(ctx, 4, handle);
+            ps2_stubs::fclose(ram, &ctx, &test.runtime);
+        });
+
         tc.Run("ROM0 ROMVER is exposed as the 14-byte firmware pseudo-file", [](TestCase &t)
         {
             TestContext test;
