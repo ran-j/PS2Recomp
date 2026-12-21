@@ -1266,19 +1266,28 @@ int EeScheduler::setIrqHandlerEnabled(bool dmac, int id, bool enabled)
 int EeScheduler::setIrqCauseEnabled(bool dmac, uint32_t cause, bool enabled)
 {
     assertExecutor();
-    if (cause < 32u)
+    // Kernel semantics: return 1 if this call changed the cause's state, 0 if it was already
+    // enabled/disabled. Games use DisableIntc's result to decide whether to re-enable afterwards.
+    if (cause >= 32u)
     {
-        uint32_t &mask = dmac ? m_enabledDmacMask : m_enabledIntcMask;
-        if (enabled)
-        {
-            mask |= 1u << cause;
-        }
-        else
-        {
-            mask &= ~(1u << cause);
-        }
+        return 0;
     }
-    return KE_OK;
+    uint32_t &mask = dmac ? m_enabledDmacMask : m_enabledIntcMask;
+    const uint32_t bit = 1u << cause;
+    const bool wasEnabled = (mask & bit) != 0u;
+    if (wasEnabled == enabled)
+    {
+        return 0;
+    }
+    if (enabled)
+    {
+        mask |= bit;
+    }
+    else
+    {
+        mask &= ~bit;
+    }
+    return 1;
 }
 
 void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)

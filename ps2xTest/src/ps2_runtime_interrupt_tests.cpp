@@ -403,25 +403,37 @@ void register_ps2_runtime_interrupt_tests()
             setRegU32(disableIntcCtx, 4, 2u);
             t.IsTrue(callSyscall(static_cast<uint32_t>(-0x1B), env.rdram.data(), &disableIntcCtx, &env.runtime),
                      "negative iDisableIntc syscall id should dispatch");
-            t.Equals(getRegS32(disableIntcCtx, 2), KE_OK, "negative iDisableIntc should return KE_OK");
+            t.Equals(getRegS32(disableIntcCtx, 2), 1, "iDisableIntc of an enabled cause should return 1");
+
+            R5900Context disableIntcAgainCtx{};
+            setRegU32(disableIntcAgainCtx, 4, 2u);
+            t.IsTrue(callSyscall(static_cast<uint32_t>(-0x1B), env.rdram.data(), &disableIntcAgainCtx, &env.runtime),
+                     "repeated iDisableIntc syscall should dispatch");
+            t.Equals(getRegS32(disableIntcAgainCtx, 2), 0, "iDisableIntc of a disabled cause should return 0");
 
             R5900Context enableIntcCtx{};
             setRegU32(enableIntcCtx, 4, 2u);
             t.IsTrue(callSyscall(static_cast<uint32_t>(-0x1A), env.rdram.data(), &enableIntcCtx, &env.runtime),
                      "negative iEnableIntc syscall id should dispatch");
-            t.Equals(getRegS32(enableIntcCtx, 2), KE_OK, "negative iEnableIntc should return KE_OK");
+            t.Equals(getRegS32(enableIntcCtx, 2), 1, "iEnableIntc of a disabled cause should return 1");
+
+            R5900Context enableIntcAgainCtx{};
+            setRegU32(enableIntcAgainCtx, 4, 2u);
+            t.IsTrue(callSyscall(static_cast<uint32_t>(-0x1A), env.rdram.data(), &enableIntcAgainCtx, &env.runtime),
+                     "repeated iEnableIntc syscall should dispatch");
+            t.Equals(getRegS32(enableIntcAgainCtx, 2), 0, "iEnableIntc of an enabled cause should return 0");
 
             R5900Context disableDmacCtx{};
             setRegU32(disableDmacCtx, 4, 5u);
             t.IsTrue(callSyscall(static_cast<uint32_t>(-0x1D), env.rdram.data(), &disableDmacCtx, &env.runtime),
                      "negative iDisableDmac syscall id should dispatch");
-            t.Equals(getRegS32(disableDmacCtx, 2), KE_OK, "negative iDisableDmac should return KE_OK");
+            t.Equals(getRegS32(disableDmacCtx, 2), 1, "iDisableDmac of an enabled channel should return 1");
 
             R5900Context enableDmacCtx{};
             setRegU32(enableDmacCtx, 4, 5u);
             t.IsTrue(callSyscall(static_cast<uint32_t>(-0x1C), env.rdram.data(), &enableDmacCtx, &env.runtime),
                      "negative iEnableDmac syscall id should dispatch");
-            t.Equals(getRegS32(enableDmacCtx, 2), KE_OK, "negative iEnableDmac should return KE_OK");
+            t.Equals(getRegS32(enableDmacCtx, 2), 1, "iEnableDmac of a disabled channel should return 1");
 
             R5900Context setEventFlagCtx{};
             setRegU32(setEventFlagCtx, 4, static_cast<uint32_t>(eid));
