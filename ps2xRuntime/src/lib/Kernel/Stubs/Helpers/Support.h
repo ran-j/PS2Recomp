@@ -1522,13 +1522,16 @@ namespace
 
 namespace
 {
+    // libgraph sceGsGParam: four shorts (sceGsInterMode, sceGsOutMode, sceGsFFMode, sceGsVersion).
+    // Recompiled SDK code reads them with lh at 0/2/4/6, so the layout must match.
     struct GsGParam
     {
-        uint8_t interlace;
-        uint8_t omode;
-        uint8_t ffmode;
-        uint8_t version;
+        int16_t interlace;
+        int16_t omode;
+        int16_t ffmode;
+        int16_t version;
     };
+    static_assert(sizeof(GsGParam) == 8u, "sceGsGParam is four 16-bit fields");
 
     struct GsDispEnvMem
     {
