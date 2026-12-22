@@ -6362,5 +6362,77 @@ void register_ps2_gs_tests()
             t.IsTrue(pattern2Ok,
                      "second T4HL transfer to a different DBP should be byte-correct, proving the discarded excess bytes from the first transfer did not leak into subsequent transfer state");
         });
+
+        tc.Run("GS CT24 and Z24 draws preserve the upper byte shared with 8H/4H textures", [](TestCase &t)
+        {
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            for (uint32_t off = 0u; off < 32u * 8192u; off += 4u)
+            {
+                vram[off + 3u] = 0xA5u;
+                vram[32u * 8192u + off + 3u] = 0x5Au;
+            }
+
+            GSCpuBackend gs;
+            gs.Initialize(vram.data(), static_cast<uint32_t>(vram.size()));
+            gs.SetRasterThreads(4u);
+
+            GSTex0Reg clutTex{};
+            clutTex.psm = GS_PSM_T8H;
+            clutTex.cpsm = GS_PSM_CT32;
+            clutTex.cbp = 13000u;
+            clutTex.cld = 1u;
+            gs.LoadClut(clutTex, GSTexClutReg{});
+
+            const uint32_t topFormats[3] = {GS_PSM_T8H, GS_PSM_T4HL, GS_PSM_T4HH};
+            for (uint32_t i = 0u; i < 32u; ++i)
+            {
+                GSPrimitiveBatch batch{};
+                GSDrawState &state = batch.state;
+                auto &ctx = state.context;
+                ctx.frame.fbp = 0u;
+                ctx.frame.fbw = 4u;
+                ctx.frame.psm = GS_PSM_CT24;
+                ctx.zbuf.zbp = 32u;
+                ctx.zbuf.psm = GS_PSM_Z24;
+                ctx.scissor = {0u, 255u, 0u, 255u};
+                ctx.test = (2ull << 17u) | (1ull << 16u);
+                ctx.alpha = 0x80ull << 32u | 0x44u;
+                ctx.tex0.psm = static_cast<uint8_t>(topFormats[i % 3u]);
+                ctx.tex0.tbp0 = (i % 2u == 0u) ? 0u : frameBaseToBlock(32u);
+                ctx.tex0.tbw = 4u;
+                ctx.tex0.tcc = 1u;
+                ctx.tex0.tfx = 1u;
+                ctx.tex0.cpsm = GS_PSM_CT32;
+                state.textureWidth = 256u;
+                state.textureHeight = 256u;
+                state.prim.type = GS_PRIM_SPRITE;
+                state.prim.tme = true;
+                state.prim.fst = true;
+                state.prim.abe = true;
+                batch.vertexCount = 2u;
+                batch.vertices[0].x = 0.0f;
+                batch.vertices[0].y = 0.0f;
+                batch.vertices[0].z = static_cast<double>(0x1000u + i * 0x100u);
+                batch.vertices[1].x = 256.0f;
+                batch.vertices[1].y = 256.0f;
+                batch.vertices[1].z = batch.vertices[0].z;
+                batch.vertices[1].u = 256u * 16u;
+                batch.vertices[1].v = 256u * 16u;
+                batch.vertices[1].r = batch.vertices[1].g = batch.vertices[1].b = batch.vertices[1].a = 0x80u;
+                gs.Submit(batch);
+            }
+            gs.Flush();
+
+            bool upperIntact = true;
+            for (uint32_t off = 0u; off < 32u * 8192u; off += 4u)
+            {
+                if (vram[off + 3u] != 0xA5u || vram[32u * 8192u + off + 3u] != 0x5Au)
+                {
+                    upperIntact = false;
+                    break;
+                }
+            }
+            t.IsTrue(upperIntact, "CT24 and Z24 draws must preserve the upper byte shared with 8H/4H textures");
+        });
     });
 }
