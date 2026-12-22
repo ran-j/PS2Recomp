@@ -199,7 +199,11 @@ namespace
                 return false;
         }
         std::tm local{};
+#ifdef _WIN32
+        localtime_s(&local, &before);
+#else
         localtime_r(&before, &local);
+#endif
         return expect(clock[0] == 0u, "the clock status byte should report success") &&
                expect(fromBcd(clock[1]) < 60 && fromBcd(clock[2]) < 60 && fromBcd(clock[3]) < 24,
                       "time of day should be in range") &&
