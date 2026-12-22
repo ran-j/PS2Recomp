@@ -120,6 +120,30 @@ void register_ps2_float_semantics_tests()
             }
         });
 
+        tc.Run("VU R register LFSR matches a retail console", [](TestCase &t)
+        {
+            // VRNEXT results measured on a retail SCPH-77001 (issue #439).
+            t.Equals(ps2_vu_r_next(0x3FAD0015u), 0x3FDA002Bu, "VRNEXT from 0x3FAD0015");
+            t.Equals(ps2_vu_r_next(0x3FC00001u), 0x3F800003u, "VRNEXT from 0x3FC00001");
+
+            // R always reads as a float in [1, 2): only the low 23 bits come from the source.
+            t.Equals(ps2_vu_r_value(0xFFFFFFFFu), 0x3FFFFFFFu, "VRINIT keeps 23 bits");
+            t.Equals(ps2_vu_r_value(0x00000000u), 0x3F800000u, "VRINIT of 0 gives 1.0");
+
+            uint32_t r = 0x3F800001u;
+            for (int i = 0; i < 1000; ++i)
+            {
+                r = ps2_vu_r_next(r);
+                float value = 0.0f;
+                std::memcpy(&value, &r, sizeof(value));
+                if (!(value >= 1.0f && value < 2.0f))
+                {
+                    t.IsTrue(false, "R must stay in [1, 2) at step " + std::to_string(i));
+                    break;
+                }
+            }
+        });
+
         tc.Run("exponent 255 is an ordinary exponent, not Inf or NaN", [](TestCase &t)
         {
             const float twoPow128 = floatOf(kTwoPow128);

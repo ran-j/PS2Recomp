@@ -920,8 +920,7 @@ namespace ps2recomp
                     inst.modificationInfo.modifiesControl = false; /* Reads R, writes VF */
                     break;
                 case VU0_S2_VRNEXT:
-                    inst.modificationInfo.modifiesControl = true; /* Modifies R */
-                    inst.modificationInfo.modifiesVFR = false;
+                    inst.modificationInfo.modifiesControl = true; /* Modifies R, and writes R to ft */
                     break;
                 case VU0_S2_VABS:
                 case VU0_S2_VMOVE:
