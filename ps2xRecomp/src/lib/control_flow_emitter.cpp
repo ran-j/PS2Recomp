@@ -464,36 +464,28 @@ namespace ps2recomp
         const uint32_t target = conditionalBranchTarget();
         const bool likely = isLikelyBranch();
         const std::string branchTakenVar = fmt::format("branch_taken_0x{:x}", m_branchInst.address);
-        std::string unconditionalLinkCode;
-        std::string conditionalLinkCode;
+        std::string linkCode;
 
-        if (m_branchInst.opcode == OPCODE_REGIMM)
+        // The and-link branches write $ra whether or not the branch is taken; the likely forms
+        // only skip the delay slot.
+        if (m_branchInst.opcode == OPCODE_REGIMM &&
+            (m_branchInst.rt == REGIMM_BLTZAL || m_branchInst.rt == REGIMM_BGEZAL ||
+             m_branchInst.rt == REGIMM_BLTZALL || m_branchInst.rt == REGIMM_BGEZALL))
         {
-            if (m_branchInst.rt == REGIMM_BLTZAL || m_branchInst.rt == REGIMM_BGEZAL)
-            {
-                unconditionalLinkCode = fmt::format("SET_GPR_U32(ctx, 31, 0x{:X}u);", fallthroughPc());
-            }
-            else if (m_branchInst.rt == REGIMM_BLTZALL || m_branchInst.rt == REGIMM_BGEZALL)
-            {
-                conditionalLinkCode = fmt::format("SET_GPR_U32(ctx, 31, 0x{:X}u);", fallthroughPc());
-            }
+            linkCode = fmt::format("SET_GPR_U32(ctx, 31, 0x{:X}u);", fallthroughPc());
         }
 
         m_ss << "    {\n";
         m_ss << "        const bool " << branchTakenVar << " = (" << conditionalBranchExpression() << ");\n";
 
-        if (!unconditionalLinkCode.empty())
+        if (!linkCode.empty())
         {
-            m_ss << "        " << unconditionalLinkCode << "\n";
+            m_ss << "        " << linkCode << "\n";
         }
 
         if (likely)
         {
             m_ss << "        if (" << branchTakenVar << ") {\n";
-            if (!conditionalLinkCode.empty())
-            {
-                m_ss << "            " << conditionalLinkCode << "\n";
-            }
             emitDelaySlot("            ");
 
             if (isInternalTarget(target))
@@ -509,11 +501,6 @@ namespace ps2recomp
         }
         else
         {
-            if (!conditionalLinkCode.empty())
-            {
-                m_ss << "        if (" << branchTakenVar << ") { " << conditionalLinkCode << " }\n";
-            }
-
             emitDelaySlot("        ");
 
             m_ss << "        if (" << branchTakenVar << ") {\n";
