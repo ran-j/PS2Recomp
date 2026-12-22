@@ -71,6 +71,26 @@ namespace ps2recomp
                  (m_branchInst.rt == COP2_BC_BCFL || m_branchInst.rt == COP2_BC_BCTL)));
     }
 
+    // Conditional encodings whose condition can never be false: beq/beql $x,$x (b), blez/blezl $0
+    // and bgez/bgezl $0. The linking forms (bgezal $0 = bal) are left to the call path.
+    bool ControlFlowEmitter::isAlwaysTakenBranch() const
+    {
+        switch (m_branchInst.opcode)
+        {
+        case OPCODE_BEQ:
+        case OPCODE_BEQL:
+            return m_branchInst.rs == m_branchInst.rt;
+        case OPCODE_BLEZ:
+        case OPCODE_BLEZL:
+            return m_branchInst.rs == 0u;
+        case OPCODE_REGIMM:
+            return m_branchInst.rs == 0u &&
+                   (m_branchInst.rt == REGIMM_BGEZ || m_branchInst.rt == REGIMM_BGEZL);
+        default:
+            return false;
+        }
+    }
+
     std::vector<uint32_t> ControlFlowEmitter::resolvedLocalIndirectTargets() const
     {
         if (m_branchInst.opcode != OPCODE_SPECIAL)
@@ -158,6 +178,24 @@ namespace ps2recomp
 
         m_ss << fmt::format("    if (ctx->pc == 0x{:X}u) {{\n", delayPc());
         emitDelaySlot("        ");
+
+        // An always-taken branch never falls through, so its delay slot can only continue at the target.
+        if (isAlwaysTakenBranch())
+        {
+            const uint32_t target = conditionalBranchTarget();
+            if (isInternalTarget(target))
+            {
+                emitInternalTarget(target, branchPc(), "        ");
+            }
+            else
+            {
+                m_ss << fmt::format("        ctx->pc = 0x{:X}u;\n", target);
+                m_ss << "        return;\n";
+            }
+            m_ss << "    }\n";
+            return;
+        }
+
         m_ss << fmt::format("        ctx->pc = 0x{:X}u;\n", fallthroughPc());
 
         if (isInternalTarget(fallthroughPc()))
@@ -540,7 +578,7 @@ namespace ps2recomp
 
     void ControlFlowEmitter::emitFallthroughLabelIfNeeded()
     {
-        if (isInternalTarget(delayPc()) && !isInternalTarget(fallthroughPc()))
+        if (isInternalTarget(delayPc()) && !isInternalTarget(fallthroughPc()) && !isAlwaysTakenBranch())
         {
             m_ss << fmt::format("label_fallthrough_0x{:x}:\n", branchPc());
         }
