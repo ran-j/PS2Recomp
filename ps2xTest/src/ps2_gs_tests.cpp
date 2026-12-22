@@ -16,6 +16,7 @@
 #include "Stubs/GS.h"
 
 #include <atomic>
+#include <cfenv>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -1113,6 +1114,84 @@ void register_ps2_gs_tests()
                      "F=0 should replace the point RGB with black FOGCOL");
             t.Equals(renderFoggedPoint(true, 0x00u, 0x00302010u), 0x802F1F0Fu,
                      "F=0 should replace point RGB with the programmed FOGCOL");
+        });
+
+        tc.Run("GS rasterizes the same under the caller's round-toward-zero mode and restores it", [](TestCase &t)
+        {
+            // VU1 runs its programs with FE_TOWARDZERO and XGKICK hands packets
+            // to the GS inside that scope. The GS must not inherit that mode.
+            auto drawShadedTriangles = [](int roundingMode, int &modeAfterDraw) -> std::vector<uint8_t>
+            {
+                std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+                GS gs;
+                gs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
+
+                constexpr uint64_t kFrame =
+                    (1ull << 16) |
+                    (static_cast<uint64_t>(GS_PSM_CT32) << 24);
+                constexpr uint64_t kZbufAddress = 0x80ull;
+                constexpr uint64_t kZbuf =
+                    kZbufAddress |
+                    (static_cast<uint64_t>(GS_PSM_Z32) << 24);
+                constexpr uint64_t kScissor = (63ull << 16) | (63ull << 48);
+                constexpr uint64_t kTest = 0x30000ull; // ZTE on, ZTST ALWAYS
+                constexpr uint64_t kPrim =
+                    static_cast<uint64_t>(GS_PRIM_TRIANGLE) |
+                    (1ull << 3); // IIP: Gouraud
+
+                auto xyz = [](uint32_t x16, uint32_t y16, uint32_t z) -> uint64_t
+                {
+                    return static_cast<uint64_t>(x16) |
+                           (static_cast<uint64_t>(y16) << 16) |
+                           (static_cast<uint64_t>(z) << 32);
+                };
+
+                std::vector<uint8_t> packet;
+                appendU64(packet, makeGifTag(17u, GIF_FMT_PACKED, 1u, true));
+                appendU64(packet, 0x0Eull); // REGS[0] = A+D
+                appendGifAd(packet, kFrame, GS_REG_FRAME_1);
+                appendGifAd(packet, kZbuf, GS_REG_ZBUF_1);
+                appendGifAd(packet, kScissor, GS_REG_SCISSOR_1);
+                appendGifAd(packet, 0ull, GS_REG_XYOFFSET_1);
+                appendGifAd(packet, kTest, GS_REG_TEST_1);
+                appendGifAd(packet, kPrim, GS_REG_PRIM);
+                appendGifAd(packet, 0x3F800000C0137F05ull, GS_REG_RGBAQ);
+                appendGifAd(packet, xyz(0x0013u, 0x0027u, 0x00F00013u), GS_REG_XYZ2);
+                appendGifAd(packet, 0x3F80000011E903FBull, GS_REG_RGBAQ);
+                appendGifAd(packet, xyz(0x03E5u, 0x0101u, 0x0F1003A7u), GS_REG_XYZ2);
+                appendGifAd(packet, 0x3F8000007F59C433ull, GS_REG_RGBAQ);
+                appendGifAd(packet, xyz(0x0119u, 0x03EBu, 0x5A0101F3u), GS_REG_XYZ2);
+                appendGifAd(packet, 0x3F80000003FDAB77ull, GS_REG_RGBAQ);
+                appendGifAd(packet, xyz(0x03F1u, 0x03F7u, 0xA00C3101u), GS_REG_XYZ2);
+                appendGifAd(packet, 0x3F800000F7116B9Dull, GS_REG_RGBAQ);
+                appendGifAd(packet, xyz(0x0021u, 0x03C3u, 0x0123ABCDu), GS_REG_XYZ2);
+                appendGifAd(packet, 0x3F8000002B3FE10Full, GS_REG_RGBAQ);
+                appendGifAd(packet, xyz(0x03D9u, 0x0037u, 0xFFE0F00Du), GS_REG_XYZ2);
+
+                const int callerMode = std::fegetround();
+                std::fesetround(roundingMode);
+                gs.processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
+                modeAfterDraw = std::fegetround();
+                std::fesetround(callerMode);
+                return vram;
+            };
+
+            int modeAfterNearest = -1;
+            int modeAfterTowardZero = -1;
+            const std::vector<uint8_t> nearest = drawShadedTriangles(FE_TONEAREST, modeAfterNearest);
+            const std::vector<uint8_t> towardZero = drawShadedTriangles(FE_TOWARDZERO, modeAfterTowardZero);
+
+            size_t differentBytes = 0u;
+            for (size_t i = 0; i < nearest.size(); ++i)
+            {
+                if (nearest[i] != towardZero[i])
+                    ++differentBytes;
+            }
+
+            t.Equals(modeAfterNearest, FE_TONEAREST, "the GS should leave the caller's round-to-nearest mode set");
+            t.Equals(modeAfterTowardZero, FE_TOWARDZERO, "the GS should restore the caller's round-toward-zero mode");
+            t.Equals(differentBytes, static_cast<size_t>(0u),
+                     "colour and depth should not depend on the caller's rounding mode");
         });
 
         tc.Run("PRMODE supplies primitive attributes while PRMODECONT AC is clear", [](TestCase &t)

@@ -4,6 +4,7 @@
 #include "runtime/ps2_memory.h"
 #include <atomic>
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -13,6 +14,34 @@
 namespace
 {
     static constexpr uint32_t kHostFrameWidth = 640u;
+
+    // The GS does not share the VU's floating-point state, but VU1 runs its
+    // programs with FE_TOWARDZERO and XGKICK hands packets to the GS inside
+    // that scope. Rasterize with round-to-nearest whatever the caller set, and
+    // give the caller its own mode back on exit.
+    class ScopedRoundToNearest
+    {
+    public:
+        ScopedRoundToNearest()
+            : m_previousMode(std::fegetround())
+        {
+            if (m_previousMode != FE_TONEAREST && m_previousMode >= 0)
+                m_changed = std::fesetround(FE_TONEAREST) == 0;
+        }
+
+        ~ScopedRoundToNearest()
+        {
+            if (m_changed)
+                std::fesetround(m_previousMode);
+        }
+
+        ScopedRoundToNearest(const ScopedRoundToNearest &) = delete;
+        ScopedRoundToNearest &operator=(const ScopedRoundToNearest &) = delete;
+
+    private:
+        int m_previousMode;
+        bool m_changed = false;
+    };
 
     GSPrimReg decodePrimRegister(uint64_t value)
     {
@@ -640,6 +669,7 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
 
 void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
+    ScopedRoundToNearest roundToNearest;
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (!data || sizeBytes < 16 || !m_backend)
         return;
@@ -739,6 +769,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 
 bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
+    ScopedRoundToNearest roundToNearest;
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (!data || sizeBytes < 16u || !m_backend)
         return false;
@@ -784,6 +815,7 @@ void GS::uploadImageNative(uint64_t bitbltbuf,
                            const uint8_t *data,
                            uint32_t sizeBytes)
 {
+    ScopedRoundToNearest roundToNearest;
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     uploadImageNativeUnlocked(bitbltbuf, trxpos, trxreg, trxdir, data, sizeBytes);
 }
@@ -1062,6 +1094,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
 
 void GS::writeRegister(uint8_t regAddr, uint64_t value)
 {
+    ScopedRoundToNearest roundToNearest;
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     writeRegisterUnlocked(regAddr, value);
 }
@@ -1617,12 +1650,14 @@ void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
 
 bool GS::clearFramebufferContext(uint32_t contextIndex, uint32_t rgba)
 {
+    ScopedRoundToNearest roundToNearest;
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     return m_backend && m_backend->ClearFramebuffer(m_ctx[(contextIndex != 0u) ? 1 : 0], rgba);
 }
 
 bool GS::clearActiveFramebuffer(uint32_t rgba)
 {
+    ScopedRoundToNearest roundToNearest;
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     return m_backend && m_backend->ClearFramebuffer(activeContext(), rgba);
 }
