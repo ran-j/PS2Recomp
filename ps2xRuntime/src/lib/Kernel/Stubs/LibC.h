@@ -54,8 +54,6 @@ namespace ps2_stubs
     void abs(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void atan(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void memchr(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
-    void rand(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
-    void srand(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void strcasecmp(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void vfprintf(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void vsprintf(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);

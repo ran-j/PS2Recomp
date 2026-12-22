@@ -2382,12 +2382,20 @@ void register_code_generator_tests()
         });
 
         tc.Run("resolveStubTarget allows leading underscore alias", [](TestCase &t) {
-            t.Equals(PS2Recompiler::resolveStubTarget("_rand"), StubTarget::Stub,
-                     "_rand should resolve via rand stub alias");
+            t.Equals(PS2Recompiler::resolveStubTarget("_strcmp"), StubTarget::Stub,
+                     "_strcmp should resolve via strcmp stub alias");
             t.Equals(PS2Recompiler::resolveStubTarget("_GetThreadId"), StubTarget::Syscall,
                      "_GetThreadId should resolve via GetThreadId syscall alias");
             t.Equals(PS2Recompiler::resolveStubTarget("_DefinitelyNotARealCall"), StubTarget::Unknown,
                      "unknown names must still stay unknown");
+        });
+
+        tc.Run("rand and srand keep the game's own libc code", [](TestCase &t) {
+            // Games link different newlib versions and keep the seed in their reent struct.
+            t.Equals(PS2Recompiler::resolveStubTarget("rand"), StubTarget::Unknown,
+                     "rand should not resolve to a runtime stub");
+            t.Equals(PS2Recompiler::resolveStubTarget("srand"), StubTarget::Unknown,
+                     "srand should not resolve to a runtime stub");
         });
     
     });

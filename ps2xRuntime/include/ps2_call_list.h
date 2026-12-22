@@ -194,14 +194,12 @@
     X(pow)                                    \
     X(printf)                                 \
     X(puts)                                   \
-    X(rand)                                   \
     X(read)                                   \
     X(realloc)                                \
     X(sin)                                    \
     X(snprintf)                               \
     X(sprintf)                                \
     X(sqrt)                                   \
-    X(srand)                                  \
     X(stat)                                   \
     X(strcasecmp)                             \
     X(strcat)                                 \
