@@ -1319,6 +1319,39 @@ void register_code_generator_tests()
             }
         });
 
+        tc.Run("PROT3W rotates the lower three words and keeps the upper word", [](TestCase &t) {
+            CodeGenerator gen({}, {});
+
+            Instruction inst{};
+            inst.isMMI = true;
+            inst.opcode = OPCODE_MMI;
+            inst.function = MMI_MMI2;
+            inst.sa = MMI2_PROT3W;
+            inst.rd = 3;
+            inst.rt = 5;
+
+            const std::string out = gen.translateInstruction(inst);
+            std::smatch match;
+            const std::regex shufflePattern(R"(_MM_SHUFFLE\((\d),(\d),(\d),(\d)\))");
+            const bool found = std::regex_search(out, match, shufflePattern);
+            t.IsTrue(found, "PROT3W should emit a 32-bit word shuffle of rt");
+            if (!found)
+            {
+                return;
+            }
+
+            // Apply the emitted selector on the host: word i of the result is word sel[i] of rt.
+            // The EE gives rd = {rt.w1, rt.w2, rt.w0, rt.w3} (PCSX2 MMI.cpp, PROT3W).
+            const int selector[4] = {std::stoi(match[4].str()), std::stoi(match[3].str()),
+                                     std::stoi(match[2].str()), std::stoi(match[1].str())};
+            const uint32_t input[4] = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+            const uint32_t expected[4] = {0x22222222u, 0x33333333u, 0x11111111u, 0x44444444u};
+            for (int i = 0; i < 4; ++i)
+            {
+                t.Equals(input[selector[i]], expected[i], "PROT3W word " + std::to_string(i) + " should match the EE");
+            }
+        });
+
         tc.Run("MMI halfword shift immediates use sa[3:0]", [](TestCase &t) {
             CodeGenerator gen({}, {});
 
