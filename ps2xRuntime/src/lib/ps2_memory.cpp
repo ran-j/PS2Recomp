@@ -12,6 +12,18 @@
 
 namespace
 {
+    void releaseScratchpad(uint8_t *&scratchpad) noexcept
+    {
+        if (!scratchpad)
+            return;
+
+        // Another PS2Memory may have replaced the binding since initialization.
+        auto *expected = scratchpad;
+        ps2ScratchpadHostPtrStorage().compare_exchange_strong(expected, nullptr, std::memory_order_relaxed);
+        delete[] scratchpad;
+        scratchpad = nullptr;
+    }
+
     inline void inRange(uint32_t offset, size_t bytes, size_t regionSize, const char *op, uint32_t address)
     {
         if (static_cast<uint64_t>(offset) + static_cast<uint64_t>(bytes) > static_cast<uint64_t>(regionSize))
@@ -251,7 +263,6 @@ static inline uint32_t gs_vram_offset(uint32_t basePage, uint32_t x, uint32_t y,
 PS2Memory::PS2Memory()
     : m_rdram(nullptr), m_scratchpad(nullptr), iop_ram(nullptr), m_seenGifCopy(false), m_gsVRAM(nullptr)
 {
-    ps2SetScratchpadHostPtr(nullptr);
     m_ipu.setInputSource([this](uint8_t *destination, size_t maxQuadwords)
                          { return pullToIpu(destination, maxQuadwords); });
 }
@@ -264,12 +275,7 @@ PS2Memory::~PS2Memory()
         m_rdram = nullptr;
     }
 
-    if (m_scratchpad)
-    {
-        ps2SetScratchpadHostPtr(nullptr);
-        delete[] m_scratchpad;
-        m_scratchpad = nullptr;
-    }
+    releaseScratchpad(m_scratchpad);
 
     if (m_gsVRAM)
     {
@@ -310,7 +316,7 @@ bool PS2Memory::initialize(size_t ramSize)
     auto cleanup = [this]()
     {
         delete[] m_rdram;
-        delete[] m_scratchpad;
+        releaseScratchpad(m_scratchpad);
         delete[] iop_ram;
         delete[] m_gsVRAM;
         delete[] m_vu0Code;
@@ -318,8 +324,6 @@ bool PS2Memory::initialize(size_t ramSize)
         delete[] m_vu1Code;
         delete[] m_vu1Data;
         m_rdram = nullptr;
-        m_scratchpad = nullptr;
-        ps2SetScratchpadHostPtr(nullptr);
         iop_ram = nullptr;
         m_gsVRAM = nullptr;
         m_vu0Code = nullptr;
@@ -354,7 +358,6 @@ bool PS2Memory::initialize(size_t ramSize)
         // Allocate scratchpad
         m_scratchpad = new uint8_t[PS2_SCRATCHPAD_SIZE];
         std::memset(m_scratchpad, 0, PS2_SCRATCHPAD_SIZE);
-        ps2SetScratchpadHostPtr(m_scratchpad);
 
         // Initialize EE TLB entries (R5900 has 48 entries).
         m_tlbEntries.assign(48, TLBEntry{0, 0, 0, false});
@@ -401,6 +404,7 @@ bool PS2Memory::initialize(size_t ramSize)
         // Initialize DMA registers
         memset(dma_regs, 0, sizeof(dma_regs));
 
+        ps2SetScratchpadHostPtr(m_scratchpad);
         return true;
     }
     catch (const std::exception &e)

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+#include <memory>
 #include <vector>
 
 namespace
@@ -463,6 +464,24 @@ void register_ps2_memory_tests()
 
             t.Equals(mem.advanceEeTimers(6u), 1u, "Timer0 compare should raise TIM0 after three BUSCLK ticks");
             t.Equals(mem.readIORegister(kTimer0Count), 0u, "ZRET should clear COUNT when it equals COMP");
+        });
+
+        tc.Run("only the bound memory instance clears the scratchpad", [](TestCase &t)
+        {
+            auto first = std::make_unique<PS2Memory>();
+            t.IsTrue(first->initialize(), "first memory should initialize");
+            t.Equals(ps2GetScratchpadHostPtr(), first->getScratchpad(), "first scratchpad should be bound");
+            {
+                PS2Memory second;
+                t.Equals(ps2GetScratchpadHostPtr(), first->getScratchpad(),
+                         "construction alone must not clear the current binding");
+                t.IsTrue(second.initialize(), "second memory should initialize");
+                t.Equals(ps2GetScratchpadHostPtr(), second.getScratchpad(), "second scratchpad should be bound");
+                first.reset();
+                t.Equals(ps2GetScratchpadHostPtr(), second.getScratchpad(),
+                         "destroying the previous owner must not unbind the new scratchpad");
+            }
+            t.IsNull(ps2GetScratchpadHostPtr(), "destroying the current owner should clear the binding");
         });
 
         tc.Run("scratchpad alias accesses the same bytes as base", [](TestCase &t)
