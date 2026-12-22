@@ -72,6 +72,8 @@ namespace
     constexpr uint32_t kInvocationQueuePc = 0x00160530u;
     constexpr uint32_t kInvocationQueueResumePc = 0x00160540u;
     constexpr uint32_t kInvocationQueueHandlerPc = 0x00160550u;
+    constexpr uint32_t kLateTimer2WaitPc = 0x00160560u;
+    constexpr uint32_t kLateTimer2HandlerPc = 0x00160570u;
 
     constexpr uint32_t kTimer2Count = 0x10001000u;
     constexpr uint32_t kTimer2Mode = 0x10001010u;
@@ -93,6 +95,7 @@ namespace
     uint64_t g_vsyncTick = 0;
     uint64_t g_vsyncCsr = 0;
     std::atomic<bool> g_timer2Resumed{false};
+    uint64_t g_timer2VSyncTick = 0;
     uint32_t g_irqObservedSp = 0u;
     uint32_t g_invocationQueueRuns = 0u;
     uint32_t g_invocationQueueSp = 0u;
@@ -317,6 +320,34 @@ namespace
         EeScheduler &scheduler = runtime->eeScheduler();
         g_testSemaphoreId = scheduler.createSemaphore(0, 1, 0u, 0u);
         scheduler.addIrqHandler(false, 11u, kTimer2HandlerPc, true, 0u, 0u, 0u);
+
+        PS2Memory &memory = runtime->memory();
+        memory.writeIORegister(kTimer2Count, 0u);
+        memory.writeIORegister(kTimer2Compare, 8u);
+        memory.writeIORegister(kTimer2Mode,
+                               kTimerModeBusClockDiv256 | kTimerModeCue | kTimerModeCmpe | kTimerModeEquf);
+
+        ctx->pc = kTimer2ResumePc;
+        scheduler.waitSemaphore(g_testSemaphoreId);
+    }
+
+    void schedulerLateTimer2Handler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_timer2VSyncTick = runtime->memory().gs().vsyncTick.load(std::memory_order_acquire);
+        schedulerTimer2Handler(rdram, ctx, runtime);
+    }
+
+    void schedulerLateTimer2Wait(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        // Let host time pass the first VBlank's host deadline without
+        // advancing guest cycles, so only guest time still has the Timer2
+        // compare ahead of that VBlank.
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+
+        g_dispatchTrace.push_back(1);
+        EeScheduler &scheduler = runtime->eeScheduler();
+        g_testSemaphoreId = scheduler.createSemaphore(0, 1, 0u, 0u);
+        scheduler.addIrqHandler(false, 11u, kLateTimer2HandlerPc, true, 0u, 0u, 0u);
 
         PS2Memory &memory = runtime->memory();
         memory.writeIORegister(kTimer2Count, 0u);
@@ -704,6 +735,50 @@ void register_ps2_runtime_interrupt_tests()
                      "Timer2 flow should run wait, interrupt handler, then the resumed thread");
             t.Equals(g_resumedResult, g_testSemaphoreId,
                      "the Timer2 handler should hand the semaphore directly to the waiter");
+        });
+
+        tc.Run("idle wait delivers Timer2 before a later VBlank even when host time is late", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(env.runtime.memory().initialize(), "runtime memory initialize should succeed");
+            env.runtime.registerFunction(kLateTimer2WaitPc, schedulerLateTimer2Wait);
+            env.runtime.registerFunction(kTimer2ResumePc, schedulerTimer2Resume);
+            env.runtime.registerFunction(kLateTimer2HandlerPc, schedulerLateTimer2Handler);
+
+            g_dispatchTrace.clear();
+            g_resumedResult = -1;
+            g_timer2VSyncTick = 0u;
+            g_timer2Resumed.store(false, std::memory_order_release);
+            R5900Context mainContext{};
+            mainContext.pc = kLateTimer2WaitPc;
+            std::atomic<bool> schedulerThrew{false};
+            std::thread gameThread([&]()
+            {
+                try
+                {
+                    env.runtime.eeScheduler().reset(env.rdram.data(), mainContext);
+                    env.runtime.eeScheduler().run();
+                }
+                catch (...)
+                {
+                    schedulerThrew.store(true, std::memory_order_release);
+                }
+            });
+
+            const bool resumed = waitUntil([]()
+            {
+                return g_timer2Resumed.load(std::memory_order_acquire);
+            }, std::chrono::milliseconds(500));
+            if (!resumed)
+            {
+                env.runtime.requestStop();
+            }
+            gameThread.join();
+
+            t.IsTrue(resumed, "Timer2 compare should wake the semaphore waiter");
+            t.IsFalse(schedulerThrew.load(std::memory_order_acquire), "Timer2 IRQ path should not throw");
+            t.Equals(g_timer2VSyncTick, 0ull,
+                     "Timer2 is due thousands of guest cycles before the first VBlank, so it must run first");
         });
 
         tc.Run("scheduler stop wakes an idle VSync wait without a timeout", [](TestCase &t)

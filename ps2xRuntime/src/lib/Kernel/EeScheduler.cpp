@@ -2065,11 +2065,13 @@ void EeScheduler::waitForEvent()
     }
     if (hasTimerDeadline)
     {
-        const auto timerHostDeadline = std::chrono::steady_clock::now() + eeCyclesToHostDuration(timerCycles);
-        if (timerHostDeadline < hostDeadline)
+        // Pick the earlier event in guest cycles. Host times include wake-up
+        // lateness and must not reorder guest events.
+        const uint64_t timerCycle = m_eeCycle + timerCycles;
+        if (m_deadlines.empty() || timerCycle < deadlineCycle)
         {
-            deadlineCycle = m_eeCycle + timerCycles;
-            hostDeadline = timerHostDeadline;
+            deadlineCycle = timerCycle;
+            hostDeadline = std::chrono::steady_clock::now() + eeCyclesToHostDuration(timerCycles);
         }
     }
 
