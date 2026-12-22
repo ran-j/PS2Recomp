@@ -5,6 +5,7 @@
 #include "ps2_stubs.h"
 #include "runtime/ee_scheduler.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -398,6 +399,41 @@ namespace
     void schedulerHigh(uint8_t *, R5900Context *ctx, PS2Runtime *)
     {
         gSchedulerTrace->push_back(5);
+        ctx->pc = 0u;
+    }
+
+    // Busy guest code that uses a whole time slice per call and only leaves at checkpoints.
+    void schedulerSliceSpinA(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        gSchedulerTrace->push_back(10);
+        if (std::count(gSchedulerTrace->begin(), gSchedulerTrace->end(), 10) >= 4)
+        {
+            ctx->pc = 0u;
+            return;
+        }
+        ctx->pc = K_SCHED_A;
+        (void)runtime->eeScheduler().checkpointDue(static_cast<uint32_t>(EeScheduler::kDefaultTimeSliceCycles));
+    }
+
+    void schedulerSliceStopB(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        gSchedulerTrace->push_back(20);
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
+    // Readies a higher-priority thread without a syscall, then reaches a checkpoint after a full slice.
+    void schedulerSliceWakeHigh(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        gSchedulerTrace->push_back(10);
+        ctx->pc = K_SCHED_A_RESUME;
+        runtime->eeScheduler().startThread(gSchedulerCreatedId, 0u, *ctx, false);
+        (void)runtime->eeScheduler().checkpointDue(static_cast<uint32_t>(EeScheduler::kDefaultTimeSliceCycles));
+    }
+
+    void schedulerSliceWakeHighResume(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    {
+        gSchedulerTrace->push_back(11);
         ctx->pc = 0u;
     }
 
@@ -973,6 +1009,54 @@ void register_ps2_runtime_kernel_tests()
 
             const std::vector<int> expected{1, 30, 5, 31};
             t.IsTrue(trace == expected, "higher priority should run before the starter continues");
+        });
+
+        tc.Run("an expired time slice does not rotate threads of equal priority", [](TestCase &t)
+        {
+            TestEnv env;
+            std::vector<int> trace;
+            gSchedulerTrace = &trace;
+            env.runtime.registerFunction(K_SCHED_MAIN, schedulerMainExit);
+            env.runtime.registerFunction(K_SCHED_A, schedulerSliceSpinA);
+            env.runtime.registerFunction(K_SCHED_B, schedulerSliceStopB);
+            env.ctx.pc = K_SCHED_MAIN;
+
+            EeScheduler &ee = env.runtime.eeScheduler();
+            ee.reset(env.rdram.data(), env.ctx);
+            const int spinner = ee.createThread(EeThreadCreateParams{0, K_SCHED_A, 0x20000u, 0x800u, 0, 27, 0});
+            const int peer = ee.createThread(EeThreadCreateParams{0, K_SCHED_B, 0x21000u, 0x800u, 0, 27, 0});
+            ee.startThread(spinner, 0, env.ctx, false);
+            ee.startThread(peer, 0, env.ctx, false);
+            ee.run();
+
+            const std::vector<int> expected{1, 10, 10, 10, 10, 20};
+            t.IsTrue(trace == expected, "the equal-priority peer should only run after the spinner exits");
+        });
+
+        tc.Run("an expired time slice still yields to a higher priority and keeps the queue head", [](TestCase &t)
+        {
+            TestEnv env;
+            std::vector<int> trace;
+            gSchedulerTrace = &trace;
+            env.runtime.registerFunction(K_SCHED_MAIN, schedulerMainExit);
+            env.runtime.registerFunction(K_SCHED_A, schedulerSliceWakeHigh);
+            env.runtime.registerFunction(K_SCHED_A_RESUME, schedulerSliceWakeHighResume);
+            env.runtime.registerFunction(K_SCHED_B, schedulerSliceStopB);
+            env.runtime.registerFunction(K_SCHED_HIGH, schedulerHigh);
+            env.ctx.pc = K_SCHED_MAIN;
+
+            EeScheduler &ee = env.runtime.eeScheduler();
+            ee.reset(env.rdram.data(), env.ctx);
+            const int low = ee.createThread(EeThreadCreateParams{0, K_SCHED_A, 0x20000u, 0x800u, 0, 27, 0});
+            const int peer = ee.createThread(EeThreadCreateParams{0, K_SCHED_B, 0x21000u, 0x800u, 0, 27, 0});
+            gSchedulerCreatedId = ee.createThread(EeThreadCreateParams{0, K_SCHED_HIGH, 0x22000u, 0x800u, 0, 15, 0});
+            ee.startThread(low, 0, env.ctx, false);
+            ee.startThread(peer, 0, env.ctx, false);
+            ee.run();
+
+            const std::vector<int> expected{1, 10, 5, 11, 20};
+            t.IsTrue(trace == expected,
+                     "the higher priority should run first, then the preempted thread before its equal-priority peer");
         });
 
         tc.Run("semaphore waiters are FIFO and signal transfers one token directly", [](TestCase &t)
