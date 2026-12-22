@@ -79,7 +79,7 @@ namespace ps2recomp
             switch (rd)
             {
             case VU0_CR_STATUS:
-                return fmt::format("ctx->vu0_status = static_cast<uint16_t>(GPR_U32(ctx, {}) & 0xFFFFu);", rt);
+                return fmt::format("ctx->vu0_status = static_cast<uint16_t>((ctx->vu0_status & 0x003Fu) | (GPR_U32(ctx, {}) & 0x0FC0u));", rt);
             case VU0_CR_MAC:
             case VU0_CR_TPC:
             case VU0_CR_VPU_STAT:
@@ -93,11 +93,11 @@ namespace ps2recomp
             case VU0_CR_Q:
                 return fmt::format("{{ uint32_t tmp = GPR_U32(ctx, {}); std::memcpy(&ctx->vu0_q, &tmp, sizeof(tmp)); }}", rt);
             case VU0_CR_CMSAR0:
-                return fmt::format("ctx->vu0_cmsar0 = GPR_U32(ctx, {});", rt);
+                return fmt::format("ctx->vu0_cmsar0 = GPR_U32(ctx, {}) & 0xFFFFu;", rt);
             case VU0_CR_FBRST:
                 return fmt::format("ctx->vu0_fbrst = GPR_U32(ctx, {}) & 0x00000C0Cu;", rt);
             case VU0_CR_CMSAR1:
-                return fmt::format("ctx->vu0_cmsar1 = GPR_U32(ctx, {});", rt);
+                return fmt::format("ctx->vu0_cmsar1 = GPR_U32(ctx, {}) & 0xFFFFu;", rt);
             default:
                 return fmt::format("// Unimplemented CTC2 VU control register: {}", rd);
             }
