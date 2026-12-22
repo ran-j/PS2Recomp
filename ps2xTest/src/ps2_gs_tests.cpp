@@ -5825,6 +5825,30 @@ void register_ps2_gs_tests()
             resetGraphForTest(rdram, runtime, 1u, 1u);
         });
 
+        tc.Run("sceGsGetGParam exposes libgraph's sceGsGParam layout (four shorts)", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+
+            R5900Context resetCtx{};
+            setRegU32(resetCtx, 4, 0u);
+            setRegU32(resetCtx, 5, 1u); // interlace
+            setRegU32(resetCtx, 6, 3u); // PAL
+            setRegU32(resetCtx, 7, 1u); // frame mode
+            ps2_stubs::sceGsResetGraph(rdram.data(), &resetCtx, &runtime);
+
+            R5900Context ctx{};
+            ps2_stubs::sceGsGetGParam(rdram.data(), &ctx, &runtime);
+            const uint32_t addr = getRegU32Test(ctx, 2);
+            t.IsTrue(addr >= PS2_SCRATCHPAD_BASE, "GParam should live in guest-visible memory");
+            int16_t fields[4]{};
+            std::memcpy(fields, runtime.memory().getScratchpad() + (addr - PS2_SCRATCHPAD_BASE), sizeof(fields));
+            t.Equals(static_cast<int32_t>(fields[0]), 1, "sceGsInterMode at offset 0");
+            t.Equals(static_cast<int32_t>(fields[1]), 3, "sceGsOutMode at offset 2 (PAL)");
+            t.Equals(static_cast<int32_t>(fields[2]), 1, "sceGsFFMode at offset 4");
+        });
+
         tc.Run("sceGsSyncV resumes through the scheduler with deterministic field parity", [](TestCase &t)
         {
             PS2Runtime runtime;

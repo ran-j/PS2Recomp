@@ -843,9 +843,9 @@ namespace ps2_stubs
 
         if (mode == 0 || mode == 5)
         {
-            g_gparam.interlace = static_cast<uint8_t>(interlace);
-            g_gparam.omode = static_cast<uint8_t>(omode);
-            g_gparam.ffmode = ffmode != 0 ? 1u : 0u;
+            g_gparam.interlace = static_cast<int16_t>(interlace & 0x1);
+            g_gparam.omode = static_cast<int16_t>(omode & 0xFF);
+            g_gparam.ffmode = static_cast<int16_t>(ffmode != 0 ? 1 : 0);
             writeGsGParamToScratch(runtime);
 
             R5900Context crt{};
