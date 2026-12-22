@@ -1641,5 +1641,284 @@ void register_ps2_runtime_expansion_tests()
             std::memcpy(&directCmd, rdram.data() + kBaseAddr + 12u, sizeof(directCmd));
             t.Equals(directCmd, 0x50000001u, "sceVif1PkCloseDirectCode should store a 1-QW DIRECT length");
         });
+
+        tc.Run("MMI multiply/divide lanes match real PS2 results", [](TestCase &t)
+        {
+            // Each case runs the statement the code generator emits (checked below) on a context and
+            // compares rd and HI/LO with ps2autotests tests/cpu/ee_simd/muldiv.expected
+            // (github.com/unknownbrackets/ps2autotests), recorded on a real PS2.
+            // Words are listed low to high (w0..w3); the .expected file prints them high to low.
+            // HI/LO values are {HI0, LO0, HI1, LO1}, i.e. ctx->hi, ctx->lo, ctx->hi1, ctx->lo1.
+            // Every row starts with HI/LO = C_HILO and rd = C_GARBAGE1. Numbers in divide rows are registers
+            // as SET_U32 loads them (the value sign-extended to 64 bits in both doublewords).
+            alignas(16) static constexpr uint32_t kZero[4] = {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u};
+            alignas(16) static constexpr uint32_t kOne[4] = {0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u};
+            alignas(16) static constexpr uint32_t kNegOne[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+            alignas(16) static constexpr uint32_t kS16Min[4] = {0xFFFF8000u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+            alignas(16) static constexpr uint32_t kS32Max[4] = {0x7FFFFFFFu, 0x00000000u, 0x00000000u, 0x00000000u};
+            alignas(16) static constexpr uint32_t kS32Min[4] = {0x80000000u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+            alignas(16) static constexpr uint32_t kGarbage1[4] = {0x00001337u, 0x00001338u, 0x00001339u, 0x0000133Au};
+            alignas(16) static constexpr uint32_t kGarbage2[4] = {0xDEADBEEFu, 0xDEADBEEEu, 0xDEADBEEDu, 0xDEADBEECu};
+            alignas(16) static constexpr uint32_t kPS16A[4] = {0x80008000u, 0xFFFFFFFFu, 0x12345678u, 0x7FFF7FFFu};
+            alignas(16) static constexpr uint32_t kPS16B[4] = {0x8000FFFFu, 0x12347FFFu, 0xFFFF8000u, 0x7FFF5678u};
+            alignas(16) static constexpr uint32_t kPS32A[4] = {0x80000000u, 0xFFFFFFFFu, 0x12345678u, 0x7FFFFFFFu};
+            alignas(16) static constexpr uint32_t kPS32B[4] = {0xFFFFFFFFu, 0x80000000u, 0x7FFFFFFFu, 0x12345678u};
+            alignas(16) static constexpr uint32_t kPS32C[4] = {0x80000000u, 0xFFFFFFFFu, 0x12345678u, 0x7FFFFFFFu};
+            alignas(16) static constexpr uint32_t kPS32D[4] = {0x7FFFFFFFu, 0x12345678u, 0xFFFFFFFFu, 0x80000000u};
+            alignas(16) static constexpr uint32_t kOnePair[4] = {0x00000001u, 0x00000000u, 0x00000001u, 0x00000000u};
+            alignas(16) static constexpr uint32_t kS32MinPair[4] = {0x80000000u, 0xFFFFFFFFu, 0x80000000u, 0xFFFFFFFFu};
+            static constexpr uint64_t kHiLo[4] = {0x0123456789ABCDEFull, 0x123456789ABCDEF0ull, 0x23456789ABCDEF01ull, 0x456789ABCDEF0123ull};
+
+            struct MmiStatement
+            {
+                const char *text;
+                void (*run)(R5900Context *ctx);
+            };
+#define MMI_LANE_STATEMENT(...) MmiStatement{#__VA_ARGS__, [](R5900Context *ctx) { __VA_ARGS__ }}
+
+            struct MmiRow
+            {
+                const char *inputs;
+                const uint32_t *rs;
+                const uint32_t *rt;
+                const uint32_t *rd; // rd before the instruction
+                uint32_t expectedRd[4];
+                uint64_t expectedHiLo[4];
+            };
+
+            struct MmiCase
+            {
+                const char *name;
+                uint32_t function;
+                uint32_t subfunction;
+                uint8_t rd;
+                uint8_t rs;
+                uint8_t rt;
+                bool checksRd;
+                MmiStatement statement;
+                std::vector<MmiRow> rows;
+            };
+
+            const std::vector<MmiCase> cases = {
+            {"PMADDW", MMI_MMI2, MMI2_PMADDW, 3, 4, 5, true,
+                MMI_LANE_STATEMENT({ __m128i result = PS2_PMADDW(ctx, GPR_VEC(ctx, 4), GPR_VEC(ctx, 5)); SET_GPR_VEC(ctx, 3, result); }),
+                {
+                    {"C_ONE, C_NEGONE", kOne, kNegOne, kGarbage1, {0x9ABCDEEFu, 0x89ABCDEFu, 0xCDEF0123u, 0xABCDEF01u}, {0xFFFFFFFF89ABCDEFull, 0xFFFFFFFF9ABCDEEFull, 0xFFFFFFFFABCDEF01ull, 0xFFFFFFFFCDEF0123ull}},
+                    {"C_S16_MIN, C_S16_MIN", kS16Min, kS16Min, kGarbage1, {0xDABCDEF0u, 0x89ABCDEFu, 0xCDEF0124u, 0xABCDEF01u}, {0xFFFFFFFF89ABCDEFull, 0xFFFFFFFFDABCDEF0ull, 0xFFFFFFFFABCDEF01ull, 0xFFFFFFFFCDEF0124ull}},
+                    {"C_S32_MAX, C_S32_MAX", kS32Max, kS32Max, kGarbage1, {0x9ABCDEF1u, 0xC9ABCDEEu, 0xCDEF0123u, 0xABCDEF01u}, {0xFFFFFFFFC9ABCDEEull, 0xFFFFFFFF9ABCDEF1ull, 0xFFFFFFFFABCDEF01ull, 0xFFFFFFFFCDEF0123ull}},
+                    {"C_S32_MIN, C_S32_MIN", kS32Min, kS32Min, kGarbage1, {0x9ABCDEF0u, 0xC9ABCDEFu, 0xCDEF0124u, 0xABCDEF01u}, {0xFFFFFFFFC9ABCDEFull, 0xFFFFFFFF9ABCDEF0ull, 0xFFFFFFFFABCDEF01ull, 0xFFFFFFFFCDEF0124ull}},
+                    {"C_GARBAGE1, C_GARBAGE2", kGarbage1, kGarbage2, kGarbage1, {0x573CA149u, 0x89ABCB6Fu, 0x47CA1AE8u, 0xABCDEC81u}, {0xFFFFFFFF89ABCB6Full, 0x00000000573CA149ull, 0xFFFFFFFFABCDEC81ull, 0x0000000047CA1AE8ull}},
+                    {"C_P_S16_A, C_P_S16_B", kPS16A, kPS16B, kGarbage1, {0x9ABC5EF0u, 0xC9AB0DF0u, 0xA2B30123u, 0xABCDE5E7u}, {0xFFFFFFFFC9AB0DF0ull, 0xFFFFFFFF9ABC5EF0ull, 0xFFFFFFFFABCDE5E7ull, 0xFFFFFFFFA2B30123ull}},
+                    {"C_P_S32_A, C_P_S32_B", kPS32A, kPS32B, kGarbage1, {0x1ABCDEF0u, 0x89ABCDF0u, 0xBBBAAAABu, 0xB4E81A3Du}, {0xFFFFFFFF89ABCDF0ull, 0x000000001ABCDEF0ull, 0xFFFFFFFFB4E81A3Dull, 0xFFFFFFFFBBBAAAABull}},
+                    {"C_P_S32_C, C_P_S32_D", kPS32C, kPS32D, kGarbage1, {0x1ABCDEF0u, 0x49ABCDF0u, 0xBBBAAAABu, 0xABCDEF01u}, {0x0000000049ABCDF0ull, 0x000000001ABCDEF0ull, 0xFFFFFFFFABCDEF01ull, 0xFFFFFFFFBBBAAAABull}},
+                }},
+            {"PMSUBW", MMI_MMI2, MMI2_PMSUBW, 3, 4, 5, true,
+                MMI_LANE_STATEMENT({ __m128i result = PS2_PMSUBW(ctx, GPR_VEC(ctx, 4), GPR_VEC(ctx, 5)); SET_GPR_VEC(ctx, 3, result); }),
+                {
+                    {"C_ONE, C_NEGONE", kOne, kNegOne, kGarbage1, {0x9ABCDEF1u, 0x89ABCDEFu, 0xCDEF0123u, 0xABCDEF01u}, {0xFFFFFFFF89ABCDEFull, 0xFFFFFFFF9ABCDEF1ull, 0xFFFFFFFFABCDEF01ull, 0xFFFFFFFFCDEF0123ull}},
+                    {"C_S16_MIN, C_S16_MIN", kS16Min, kS16Min, kGarbage1, {0x5ABCDEF0u, 0x89ABCDEFu, 0xCDEF0122u, 0xABCDEF01u}, {0xFFFFFFFF89ABCDEFull, 0x000000005ABCDEF0ull, 0xFFFFFFFFABCDEF01ull, 0xFFFFFFFFCDEF0122ull}},
+                    {"C_S32_MAX, C_S32_MAX", kS32Max, kS32Max, kGarbage1, {0x9ABCDEEFu, 0x49ABCDF0u, 0xCDEF0123u, 0xABCDEF01u}, {0x0000000049ABCDF0ull, 0xFFFFFFFF9ABCDEEFull, 0xFFFFFFFFABCDEF01ull, 0xFFFFFFFFCDEF0123ull}},
+                    {"C_S32_MIN, C_S32_MIN", kS32Min, kS32Min, kGarbage1, {0x9ABCDEF0u, 0x49ABCDEFu, 0xCDEF0122u, 0xABCDEF01u}, {0x0000000049ABCDEFull, 0xFFFFFFFF9ABCDEF0ull, 0xFFFFFFFFABCDEF01ull, 0xFFFFFFFFCDEF0122ull}},
+                    {"C_GARBAGE1, C_GARBAGE2", kGarbage1, kGarbage2, kGarbage1, {0xDE3D1C97u, 0x89ABD06Fu, 0x5413E75Eu, 0xABCDF182u}, {0xFFFFFFFF89ABD06Full, 0xFFFFFFFFDE3D1C97ull, 0xFFFFFFFFABCDF182ull, 0x000000005413E75Eull}},
+                    {"C_P_S16_A, C_P_S16_B", kPS16A, kPS16B, kGarbage1, {0x9ABD5EF0u, 0x49AC8DEEu, 0xF92B0123u, 0xABCDF81Bu}, {0x0000000049AC8DEEull, 0xFFFFFFFF9ABD5EF0ull, 0xFFFFFFFFABCDF81Bull, 0xFFFFFFFFF92B0123ull}},
+                    {"C_P_S32_A, C_P_S32_B", kPS32A, kPS32B, kGarbage1, {0x1ABCDEF0u, 0x89ABCDEFu, 0xE023579Bu, 0xA2B3C3C5u}, {0xFFFFFFFF89ABCDEFull, 0x000000001ABCDEF0ull, 0xFFFFFFFFA2B3C3C5ull, 0xFFFFFFFFE023579Bull}},
+                    {"C_P_S32_C, C_P_S32_D", kPS32C, kPS32D, kGarbage1, {0x1ABCDEF0u, 0xC9ABCDEFu, 0xE023579Bu, 0xABCDEF01u}, {0xFFFFFFFFC9ABCDEFull, 0x000000001ABCDEF0ull, 0xFFFFFFFFABCDEF01ull, 0xFFFFFFFFE023579Bull}},
+                }},
+            {"PMULTW", MMI_MMI2, MMI2_PMULTW, 3, 4, 5, true,
+                MMI_LANE_STATEMENT({ __m128i result = PS2_PMULTW(ctx, GPR_VEC(ctx, 4), GPR_VEC(ctx, 5)); SET_GPR_VEC(ctx, 3, result); }),
+                {
+                    {"C_ONE, C_NEGONE", kOne, kNegOne, kGarbage1, {0xFFFFFFFFu, 0xFFFFFFFFu, 0x00000000u, 0x00000000u}, {0xFFFFFFFFFFFFFFFFull, 0xFFFFFFFFFFFFFFFFull, 0x0000000000000000ull, 0x0000000000000000ull}},
+                    {"C_S16_MIN, C_S16_MIN", kS16Min, kS16Min, kGarbage1, {0x40000000u, 0x00000000u, 0x00000001u, 0x00000000u}, {0x0000000000000000ull, 0x0000000040000000ull, 0x0000000000000000ull, 0x0000000000000001ull}},
+                    {"C_S32_MAX, C_S32_MAX", kS32Max, kS32Max, kGarbage1, {0x00000001u, 0x3FFFFFFFu, 0x00000000u, 0x00000000u}, {0x000000003FFFFFFFull, 0x0000000000000001ull, 0x0000000000000000ull, 0x0000000000000000ull}},
+                    {"C_S32_MIN, C_S32_MIN", kS32Min, kS32Min, kGarbage1, {0x00000000u, 0x40000000u, 0x00000001u, 0x00000000u}, {0x0000000040000000ull, 0x0000000000000000ull, 0x0000000000000000ull, 0x0000000000000001ull}},
+                    {"C_GARBAGE1, C_GARBAGE2", kGarbage1, kGarbage2, kGarbage1, {0xBC7FC259u, 0xFFFFFD7Fu, 0x79DB19C5u, 0xFFFFFD7Fu}, {0xFFFFFFFFFFFFFD7Full, 0xFFFFFFFFBC7FC259ull, 0xFFFFFFFFFFFFFD7Full, 0x0000000079DB19C5ull}},
+                    {"C_P_S16_A, C_P_S16_B", kPS16A, kPS16B, kGarbage1, {0xFFFF8000u, 0x3FFF4000u, 0xD4C40000u, 0xFFFFF6E5u}, {0x000000003FFF4000ull, 0xFFFFFFFFFFFF8000ull, 0xFFFFFFFFFFFFF6E5ull, 0xFFFFFFFFD4C40000ull}},
+                    {"C_P_S32_A, C_P_S32_B", kPS32A, kPS32B, kGarbage1, {0x80000000u, 0x00000000u, 0xEDCBA988u, 0x091A2B3Bu}, {0x0000000000000000ull, 0xFFFFFFFF80000000ull, 0x00000000091A2B3Bull, 0xFFFFFFFFEDCBA988ull}},
+                    {"C_P_S32_C, C_P_S32_D", kPS32C, kPS32D, kGarbage1, {0x80000000u, 0xC0000000u, 0xEDCBA988u, 0xFFFFFFFFu}, {0xFFFFFFFFC0000000ull, 0xFFFFFFFF80000000ull, 0xFFFFFFFFFFFFFFFFull, 0xFFFFFFFFEDCBA988ull}},
+                }},
+            {"PDIVW", MMI_MMI2, MMI2_PDIVW, 0, 4, 5, false,
+                MMI_LANE_STATEMENT(PS2_PDIVW(ctx, GPR_VEC(ctx, 4), GPR_VEC(ctx, 5));),
+                {
+                    {"0, 0", kZero, kZero, nullptr, {}, {0x0000000000000000ull, 0xFFFFFFFFFFFFFFFFull, 0x0000000000000000ull, 0xFFFFFFFFFFFFFFFFull}},
+                    {"1, -1", kOnePair, kNegOne, nullptr, {}, {0x0000000000000000ull, 0xFFFFFFFFFFFFFFFFull, 0x0000000000000000ull, 0xFFFFFFFFFFFFFFFFull}},
+                    {"-1, 0", kNegOne, kZero, nullptr, {}, {0xFFFFFFFFFFFFFFFFull, 0x0000000000000001ull, 0xFFFFFFFFFFFFFFFFull, 0x0000000000000001ull}},
+                    {"-2147483648, -1", kS32MinPair, kNegOne, nullptr, {}, {0x0000000000000000ull, 0xFFFFFFFF80000000ull, 0x0000000000000000ull, 0xFFFFFFFF80000000ull}},
+                    {"-2147483648, 0", kS32MinPair, kZero, nullptr, {}, {0xFFFFFFFF80000000ull, 0x0000000000000001ull, 0xFFFFFFFF80000000ull, 0x0000000000000001ull}},
+                    {"C_GARBAGE1, C_GARBAGE2", kGarbage1, kGarbage2, nullptr, {}, {0x0000000000001337ull, 0x0000000000000000ull, 0x0000000000001339ull, 0x0000000000000000ull}},
+                    {"C_P_S16_A, C_P_S16_B", kPS16A, kPS16B, nullptr, {}, {0xFFFFFFFFFFFF8001ull, 0x0000000000000001ull, 0x0000000000005678ull, 0xFFFFFFFFFFFFDB98ull}},
+                    {"C_P_S32_A, C_P_S32_B", kPS32A, kPS32B, nullptr, {}, {0x0000000000000000ull, 0xFFFFFFFF80000000ull, 0x0000000012345678ull, 0x0000000000000000ull}},
+                    {"C_P_S32_C, C_P_S32_D", kPS32C, kPS32D, nullptr, {}, {0xFFFFFFFFFFFFFFFFull, 0xFFFFFFFFFFFFFFFFull, 0x0000000000000000ull, 0xFFFFFFFFEDCBA988ull}},
+                }},
+            {"PMADDH", MMI_MMI2, MMI2_PMADDH, 3, 4, 5, true,
+                MMI_LANE_STATEMENT({ __m128i result = PS2_PMADDH(ctx, GPR_VEC(ctx, 4), GPR_VEC(ctx, 5)); SET_GPR_VEC(ctx, 3, result); }),
+                {
+                    {"C_ONE, C_NEGONE", kOne, kNegOne, kGarbage1, {0x9ABCDEEFu, 0x89ABCDEFu, 0xCDEF0123u, 0xABCDEF01u}, {0x0123456789ABCDEFull, 0x123456789ABCDEEFull, 0x23456789ABCDEF01ull, 0x456789ABCDEF0123ull}},
+                    {"C_S16_MIN, C_S16_MIN", kS16Min, kS16Min, kGarbage1, {0xDABCDEF0u, 0x89ABCDF0u, 0xCDEF0124u, 0xABCDEF02u}, {0x0123456889ABCDF0ull, 0x12345679DABCDEF0ull, 0x2345678AABCDEF02ull, 0x456789ACCDEF0124ull}},
+                    {"C_S32_MAX, C_S32_MAX", kS32Max, kS32Max, kGarbage1, {0x9ABCDEF1u, 0x89ABCDEFu, 0xCDEF0123u, 0xABCDEF01u}, {0x0123456789ABCDEFull, 0x523356799ABCDEF1ull, 0x23456789ABCDEF01ull, 0x456789ABCDEF0123ull}},
+                    {"C_S32_MIN, C_S32_MIN", kS32Min, kS32Min, kGarbage1, {0x9ABCDEF0u, 0x89ABCDF0u, 0xCDEF0124u, 0xABCDEF02u}, {0x0123456889ABCDF0ull, 0x523456789ABCDEF0ull, 0x2345678AABCDEF02ull, 0x456789ACCDEF0124ull}},
+                    {"C_GARBAGE1, C_GARBAGE2", kGarbage1, kGarbage2, kGarbage1, {0x95DAA149u, 0x84C93BFFu, 0xC90C1AE8u, 0xA6EAB479u}, {0x0123456784C93BFFull, 0x1234567895DAA149ull, 0x23456789A6EAB479ull, 0x456789ABC90C1AE8ull}},
+                    {"C_P_S16_A, C_P_S16_B", kPS16A, kPS16B, kGarbage1, {0x9ABD5EF0u, 0x89AB4DF0u, 0xA2B30123u, 0xD7099889u}, {0x0123333389AB4DF0ull, 0x523456789ABD5EF0ull, 0x6344678AD7099889ull, 0x45677777A2B30123ull}},
+                    {"C_P_S32_A, C_P_S32_B", kPS32A, kPS32B, kGarbage1, {0x9ABCDEF0u, 0x89ABCDEFu, 0xCDEEAAABu, 0xABCD9889u}, {0x0123C56789ABCDEFull, 0x1234D6789ABCDEF0ull, 0x2C5F5555ABCD9889ull, 0x4E817777CDEEAAABull}},
+                    {"C_P_S32_C, C_P_S32_D", kPS32C, kPS32D, kGarbage1, {0x9ABCDEF0u, 0x89AB7777u, 0xCDEEAAABu, 0xABCDEF01u}, {0x0123333389AB7777ull, 0xD234D6789ABCDEF0ull, 0xE345E789ABCDEF01ull, 0x45677777CDEEAAABull}},
+                }},
+            {"PHMADH", MMI_MMI2, MMI2_PHMADH, 3, 4, 5, true,
+                MMI_LANE_STATEMENT({ __m128i result = PS2_PHMADH(ctx, GPR_VEC(ctx, 4), GPR_VEC(ctx, 5)); SET_GPR_VEC(ctx, 3, result); }),
+                {
+                    {"C_ONE, C_NEGONE", kOne, kNegOne, kGarbage1, {0xFFFFFFFFu, 0x00000000u, 0x00000000u, 0x00000000u}, {0x0000000000000000ull, 0x00000000FFFFFFFFull, 0x0000000000000000ull, 0x0000000000000000ull}},
+                    {"C_S16_MIN, C_S16_MIN", kS16Min, kS16Min, kGarbage1, {0x40000001u, 0x00000002u, 0x00000002u, 0x00000002u}, {0x0000000100000002ull, 0x0000000140000001ull, 0x0000000100000002ull, 0x0000000100000002ull}},
+                    {"C_S32_MAX, C_S32_MAX", kS32Max, kS32Max, kGarbage1, {0x3FFF0002u, 0x00000000u, 0x00000000u, 0x00000000u}, {0x0000000000000000ull, 0x3FFF00013FFF0002ull, 0x0000000000000000ull, 0x0000000000000000ull}},
+                    {"C_S32_MIN, C_S32_MIN", kS32Min, kS32Min, kGarbage1, {0x40000000u, 0x00000002u, 0x00000002u, 0x00000002u}, {0x0000000100000002ull, 0x4000000040000000ull, 0x0000000100000002ull, 0x0000000100000002ull}},
+                    {"C_GARBAGE1, C_GARBAGE2", kGarbage1, kGarbage2, kGarbage1, {0xFB1DC259u, 0xFB1D6E10u, 0xFB1D19C5u, 0xFB1CC578u}, {0x00000000FB1D6E10ull, 0x00000000FB1DC259ull, 0x00000000FB1CC578ull, 0x00000000FB1D19C5ull}},
+                    {"C_P_S16_A, C_P_S16_B", kPS16A, kPS16B, kGarbage1, {0x40008000u, 0xFFFF6DCDu, 0xD4C3EDCCu, 0x6B3AA989u}, {0xFFFFEDCCFFFF6DCDull, 0x4000000040008000ull, 0x3FFF00016B3AA989ull, 0xFFFFEDCCD4C3EDCCull}},
+                    {"C_P_S32_A, C_P_S32_B", kPS32A, kPS32B, kGarbage1, {0x00008000u, 0x00008000u, 0x09199754u, 0x09199754u}, {0x0000800000008000ull, 0x0000800000008000ull, 0x0919EDCC09199754ull, 0x0919EDCC09199754ull}},
+                    {"C_P_S32_C, C_P_S32_D", kPS32C, kPS32D, kGarbage1, {0xC0008000u, 0xFFFF9754u, 0xFFFF9754u, 0xC0008000u}, {0xFFFFEDCCFFFF9754ull, 0xC0008000C0008000ull, 0xC0008000C0008000ull, 0xFFFFEDCCFFFF9754ull}},
+                }},
+            {"PMSUBH", MMI_MMI2, MMI2_PMSUBH, 3, 4, 5, true,
+                MMI_LANE_STATEMENT({ __m128i result = PS2_PMSUBH(ctx, GPR_VEC(ctx, 4), GPR_VEC(ctx, 5)); SET_GPR_VEC(ctx, 3, result); }),
+                {
+                    {"C_ONE, C_NEGONE", kOne, kNegOne, kGarbage1, {0x9ABCDEF1u, 0x89ABCDEFu, 0xCDEF0123u, 0xABCDEF01u}, {0x0123456789ABCDEFull, 0x123456789ABCDEF1ull, 0x23456789ABCDEF01ull, 0x456789ABCDEF0123ull}},
+                    {"C_S16_MIN, C_S16_MIN", kS16Min, kS16Min, kGarbage1, {0x5ABCDEF0u, 0x89ABCDEEu, 0xCDEF0122u, 0xABCDEF00u}, {0x0123456689ABCDEEull, 0x123456775ABCDEF0ull, 0x23456788ABCDEF00ull, 0x456789AACDEF0122ull}},
+                    {"C_S32_MAX, C_S32_MAX", kS32Max, kS32Max, kGarbage1, {0x9ABCDEEFu, 0x89ABCDEFu, 0xCDEF0123u, 0xABCDEF01u}, {0x0123456789ABCDEFull, 0xD23556779ABCDEEFull, 0x23456789ABCDEF01ull, 0x456789ABCDEF0123ull}},
+                    {"C_S32_MIN, C_S32_MIN", kS32Min, kS32Min, kGarbage1, {0x9ABCDEF0u, 0x89ABCDEEu, 0xCDEF0122u, 0xABCDEF00u}, {0x0123456689ABCDEEull, 0xD23456789ABCDEF0ull, 0x23456788ABCDEF00ull, 0x456789AACDEF0122ull}},
+                    {"C_GARBAGE1, C_GARBAGE2", kGarbage1, kGarbage2, kGarbage1, {0x9F9F1C97u, 0x8E8E5FDFu, 0xD2D1E75Eu, 0xB0B12989u}, {0x012345678E8E5FDFull, 0x123456789F9F1C97ull, 0x23456789B0B12989ull, 0x456789ABD2D1E75Eull}},
+                    {"C_P_S16_A, C_P_S16_B", kPS16A, kPS16B, kGarbage1, {0x9ABC5EF0u, 0x89AC4DEEu, 0xF92B0123u, 0x80924579u}, {0x0123579B89AC4DEEull, 0xD23456789ABC5EF0ull, 0xE346678880924579ull, 0x45679BDFF92B0123ull}},
+                    {"C_P_S32_A, C_P_S32_B", kPS32A, kPS32B, kGarbage1, {0x9ABCDEF0u, 0x89ABCDEFu, 0xCDEF579Bu, 0xABCE4579u}, {0x0122C56789ABCDEFull, 0x1233D6789ABCDEF0ull, 0x1A2B79BDABCE4579ull, 0x3C4D9BDFCDEF579Bull}},
+                    {"C_P_S32_C, C_P_S32_D", kPS32C, kPS32D, kGarbage1, {0x9ABCDEF0u, 0x89AC2467u, 0xCDEF579Bu, 0xABCDEF01u}, {0x0123579B89AC2467ull, 0x5233D6789ABCDEF0ull, 0x6344E789ABCDEF01ull, 0x45679BDFCDEF579Bull}},
+                }},
+            {"PHMSBH", MMI_MMI2, MMI2_PHMSBH, 3, 4, 5, true,
+                MMI_LANE_STATEMENT({ __m128i result = PS2_PHMSBH(ctx, GPR_VEC(ctx, 4), GPR_VEC(ctx, 5)); SET_GPR_VEC(ctx, 3, result); }),
+                {
+                    {"C_ONE, C_NEGONE", kOne, kNegOne, kGarbage1, {0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u}, {0xFFFFFFFF00000000ull, 0xFFFFFFFF00000001ull, 0xFFFFFFFF00000000ull, 0xFFFFFFFF00000000ull}},
+                    {"C_S16_MIN, C_S16_MIN", kS16Min, kS16Min, kGarbage1, {0xC0000001u, 0x00000000u, 0x00000000u, 0x00000000u}, {0xFFFFFFFE00000000ull, 0xFFFFFFFEC0000001ull, 0xFFFFFFFE00000000ull, 0xFFFFFFFE00000000ull}},
+                    {"C_S32_MAX, C_S32_MAX", kS32Max, kS32Max, kGarbage1, {0x3FFF0000u, 0x00000000u, 0x00000000u, 0x00000000u}, {0xFFFFFFFF00000000ull, 0xC000FFFE3FFF0000ull, 0xFFFFFFFF00000000ull, 0xFFFFFFFF00000000ull}},
+                    {"C_S32_MIN, C_S32_MIN", kS32Min, kS32Min, kGarbage1, {0x40000000u, 0x00000000u, 0x00000000u, 0x00000000u}, {0xFFFFFFFE00000000ull, 0xBFFFFFFF40000000ull, 0xFFFFFFFE00000000ull, 0xFFFFFFFE00000000ull}},
+                    {"C_GARBAGE1, C_GARBAGE2", kGarbage1, kGarbage2, kGarbage1, {0x04E23DA7u, 0x04E291F0u, 0x04E2E63Bu, 0x04E33A88u}, {0xFFFFFFFF04E291F0ull, 0xFFFFFFFF04E23DA7ull, 0xFFFFFFFF04E33A88ull, 0xFFFFFFFF04E2E63Bull}},
+                    {"C_P_S16_A, C_P_S16_B", kPS16A, kPS16B, kGarbage1, {0x3FFF8000u, 0x00006DCBu, 0x2B3BEDCCu, 0x14C35679u}, {0x0000123300006DCBull, 0xBFFFFFFF3FFF8000ull, 0xC000FFFE14C35679ull, 0x000012332B3BEDCCull}},
+                    {"C_P_S32_A, C_P_S32_B", kPS32A, kPS32B, kGarbage1, {0x00008000u, 0x00008000u, 0x091A4444u, 0x091A4444u}, {0xFFFF7FFF00008000ull, 0xFFFF7FFF00008000ull, 0xF6E61233091A4444ull, 0xF6E61233091A4444ull}},
+                    {"C_P_S32_C, C_P_S32_D", kPS32C, kPS32D, kGarbage1, {0xC0008000u, 0x00004444u, 0x00004444u, 0xC0008000u}, {0x0000123300004444ull, 0x3FFF7FFFC0008000ull, 0x3FFF7FFFC0008000ull, 0x0000123300004444ull}},
+                }},
+            {"PMULTH", MMI_MMI2, MMI2_PMULTH, 3, 4, 5, true,
+                MMI_LANE_STATEMENT({ __m128i result = PS2_PMULTH(ctx, GPR_VEC(ctx, 4), GPR_VEC(ctx, 5)); SET_GPR_VEC(ctx, 3, result); }),
+                {
+                    {"C_ONE, C_NEGONE", kOne, kNegOne, kGarbage1, {0xFFFFFFFFu, 0x00000000u, 0x00000000u, 0x00000000u}, {0x0000000000000000ull, 0x00000000FFFFFFFFull, 0x0000000000000000ull, 0x0000000000000000ull}},
+                    {"C_S16_MIN, C_S16_MIN", kS16Min, kS16Min, kGarbage1, {0x40000000u, 0x00000001u, 0x00000001u, 0x00000001u}, {0x0000000100000001ull, 0x0000000140000000ull, 0x0000000100000001ull, 0x0000000100000001ull}},
+                    {"C_S32_MAX, C_S32_MAX", kS32Max, kS32Max, kGarbage1, {0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u}, {0x0000000000000000ull, 0x3FFF000100000001ull, 0x0000000000000000ull, 0x0000000000000000ull}},
+                    {"C_S32_MIN, C_S32_MIN", kS32Min, kS32Min, kGarbage1, {0x00000000u, 0x00000001u, 0x00000001u, 0x00000001u}, {0x0000000100000001ull, 0x4000000000000000ull, 0x0000000100000001ull, 0x0000000100000001ull}},
+                    {"C_GARBAGE1, C_GARBAGE2", kGarbage1, kGarbage2, kGarbage1, {0xFB1DC259u, 0xFB1D6E10u, 0xFB1D19C5u, 0xFB1CC578u}, {0x00000000FB1D6E10ull, 0x00000000FB1DC259ull, 0x00000000FB1CC578ull, 0x00000000FB1D19C5ull}},
+                    {"C_P_S16_A, C_P_S16_B", kPS16A, kPS16B, kGarbage1, {0x00008000u, 0xFFFF8001u, 0xD4C40000u, 0x2B3BA988u}, {0xFFFFEDCCFFFF8001ull, 0x4000000000008000ull, 0x3FFF00012B3BA988ull, 0xFFFFEDCCD4C40000ull}},
+                    {"C_P_S32_A, C_P_S32_B", kPS32A, kPS32B, kGarbage1, {0x00000000u, 0x00000000u, 0xFFFFA988u, 0xFFFFA988u}, {0x0000800000000000ull, 0x0000800000000000ull, 0x0919EDCCFFFFA988ull, 0x0919EDCCFFFFA988ull}},
+                    {"C_P_S32_C, C_P_S32_D", kPS32C, kPS32D, kGarbage1, {0x00000000u, 0xFFFFA988u, 0xFFFFA988u, 0x00000000u}, {0xFFFFEDCCFFFFA988ull, 0xC000800000000000ull, 0xC000800000000000ull, 0xFFFFEDCCFFFFA988ull}},
+                }},
+            {"PDIVBW", MMI_MMI2, MMI2_PDIVBW, 0, 4, 5, false,
+                MMI_LANE_STATEMENT(PS2_PDIVBW(ctx, GPR_VEC(ctx, 4), GPR_VEC(ctx, 5));),
+                {
+                    {"0, 0", kZero, kZero, nullptr, {}, {0x0000000000000000ull, 0xFFFFFFFFFFFFFFFFull, 0x0000000000000000ull, 0xFFFFFFFFFFFFFFFFull}},
+                    {"1, -1", kOnePair, kNegOne, nullptr, {}, {0x0000000000000000ull, 0x00000000FFFFFFFFull, 0x0000000000000000ull, 0x00000000FFFFFFFFull}},
+                    {"-1, 0", kNegOne, kZero, nullptr, {}, {0xFFFFFFFFFFFFFFFFull, 0x0000000100000001ull, 0xFFFFFFFFFFFFFFFFull, 0x0000000100000001ull}},
+                    {"-2147483648, -1", kS32MinPair, kNegOne, nullptr, {}, {0x0000000000000000ull, 0x0000000180000000ull, 0x0000000000000000ull, 0x0000000180000000ull}},
+                    {"-2147483648, 0", kS32MinPair, kZero, nullptr, {}, {0xFFFFFFFF80000000ull, 0x0000000100000001ull, 0xFFFFFFFF80000000ull, 0x0000000100000001ull}},
+                    {"C_GARBAGE1, C_GARBAGE2", kGarbage1, kGarbage2, nullptr, {}, {0x0000133800001337ull, 0x0000000000000000ull, 0x0000133A00001339ull, 0x0000000000000000ull}},
+                    {"C_P_S16_A, C_P_S16_B", kPS16A, kPS16B, nullptr, {}, {0x0000000000000000ull, 0x000000017FFF8000ull, 0x0000000000000000ull, 0x80008001EDCBA988ull}},
+                    {"C_P_S32_A, C_P_S32_B", kPS32A, kPS32B, nullptr, {}, {0x0000000000000000ull, 0x0000000180000000ull, 0x0000000000000000ull, 0x80000001EDCBA988ull}},
+                    {"C_P_S32_C, C_P_S32_D", kPS32C, kPS32D, nullptr, {}, {0x0000000000000000ull, 0x0000000180000000ull, 0x0000000000000000ull, 0x80000001EDCBA988ull}},
+                }},
+            {"PMADDUW", MMI_MMI3, MMI3_PMADDUW, 3, 4, 5, true,
+                MMI_LANE_STATEMENT({ __m128i result = PS2_PMADDUW(ctx, GPR_VEC(ctx, 4), GPR_VEC(ctx, 5)); SET_GPR_VEC(ctx, 3, result); }),
+                {
+                    {"C_ONE, C_NEGONE", kOne, kNegOne, kGarbage1, {0x9ABCDEEFu, 0x89ABCDF0u, 0xCDEF0123u, 0xABCDEF01u}, {0xFFFFFFFF89ABCDF0ull, 0xFFFFFFFF9ABCDEEFull, 0xFFFFFFFFABCDEF01ull, 0xFFFFFFFFCDEF0123ull}},
+                    {"C_S16_MIN, C_S16_MIN", kS16Min, kS16Min, kGarbage1, {0xDABCDEF0u, 0x89AACDEFu, 0xCDEF0124u, 0xABCDEEFFu}, {0xFFFFFFFF89AACDEFull, 0xFFFFFFFFDABCDEF0ull, 0xFFFFFFFFABCDEEFFull, 0xFFFFFFFFCDEF0124ull}},
+                    {"C_S32_MAX, C_S32_MAX", kS32Max, kS32Max, kGarbage1, {0x9ABCDEF1u, 0xC9ABCDEEu, 0xCDEF0123u, 0xABCDEF01u}, {0xFFFFFFFFC9ABCDEEull, 0xFFFFFFFF9ABCDEF1ull, 0xFFFFFFFFABCDEF01ull, 0xFFFFFFFFCDEF0123ull}},
+                    {"C_S32_MIN, C_S32_MIN", kS32Min, kS32Min, kGarbage1, {0x9ABCDEF0u, 0xC9ABCDEFu, 0xCDEF0124u, 0xABCDEEFFu}, {0xFFFFFFFFC9ABCDEFull, 0xFFFFFFFF9ABCDEF0ull, 0xFFFFFFFFABCDEEFFull, 0xFFFFFFFFCDEF0124ull}},
+                    {"C_GARBAGE1, C_GARBAGE2", kGarbage1, kGarbage2, kGarbage1, {0x573CA149u, 0x89ABDEA6u, 0x47CA1AE8u, 0xABCDFFBAu}, {0xFFFFFFFF89ABDEA6ull, 0x00000000573CA149ull, 0xFFFFFFFFABCDFFBAull, 0x0000000047CA1AE8ull}},
+                    {"C_P_S16_A, C_P_S16_B", kPS16A, kPS16B, kGarbage1, {0x9ABC5EF0u, 0xC9AC8DEFu, 0xA2B30123u, 0xBE023C5Fu}, {0xFFFFFFFFC9AC8DEFull, 0xFFFFFFFF9ABC5EF0ull, 0xFFFFFFFFBE023C5Full, 0xFFFFFFFFA2B30123ull}},
+                    {"C_P_S32_A, C_P_S32_B", kPS32A, kPS32B, kGarbage1, {0x1ABCDEF0u, 0x09ABCDEFu, 0xBBBAAAABu, 0xB4E81A3Du}, {0x0000000009ABCDEFull, 0x000000001ABCDEF0ull, 0xFFFFFFFFB4E81A3Dull, 0xFFFFFFFFBBBAAAABull}},
+                    {"C_P_S32_C, C_P_S32_D", kPS32C, kPS32D, kGarbage1, {0x1ABCDEF0u, 0xC9ABCDEFu, 0xBBBAAAABu, 0xBE024579u}, {0xFFFFFFFFC9ABCDEFull, 0x000000001ABCDEF0ull, 0xFFFFFFFFBE024579ull, 0xFFFFFFFFBBBAAAABull}},
+                }},
+            {"PMULTUW", MMI_MMI3, MMI3_PMULTUW, 3, 4, 5, true,
+                MMI_LANE_STATEMENT({ __m128i result = PS2_PMULTUW(ctx, GPR_VEC(ctx, 4), GPR_VEC(ctx, 5)); SET_GPR_VEC(ctx, 3, result); }),
+                {
+                    {"C_ONE, C_NEGONE", kOne, kNegOne, kGarbage1, {0xFFFFFFFFu, 0x00000000u, 0x00000000u, 0x00000000u}, {0x0000000000000000ull, 0xFFFFFFFFFFFFFFFFull, 0x0000000000000000ull, 0x0000000000000000ull}},
+                    {"C_S16_MIN, C_S16_MIN", kS16Min, kS16Min, kGarbage1, {0x40000000u, 0xFFFF0000u, 0x00000001u, 0xFFFFFFFEu}, {0xFFFFFFFFFFFF0000ull, 0x0000000040000000ull, 0xFFFFFFFFFFFFFFFEull, 0x0000000000000001ull}},
+                    {"C_S32_MAX, C_S32_MAX", kS32Max, kS32Max, kGarbage1, {0x00000001u, 0x3FFFFFFFu, 0x00000000u, 0x00000000u}, {0x000000003FFFFFFFull, 0x0000000000000001ull, 0x0000000000000000ull, 0x0000000000000000ull}},
+                    {"C_S32_MIN, C_S32_MIN", kS32Min, kS32Min, kGarbage1, {0x00000000u, 0x40000000u, 0x00000001u, 0xFFFFFFFEu}, {0x0000000040000000ull, 0x0000000000000000ull, 0xFFFFFFFFFFFFFFFEull, 0x0000000000000001ull}},
+                    {"C_GARBAGE1, C_GARBAGE2", kGarbage1, kGarbage2, kGarbage1, {0xBC7FC259u, 0x000010B6u, 0x79DB19C5u, 0x000010B8u}, {0x00000000000010B6ull, 0xFFFFFFFFBC7FC259ull, 0x00000000000010B8ull, 0x0000000079DB19C5ull}},
+                    {"C_P_S16_A, C_P_S16_B", kPS16A, kPS16B, kGarbage1, {0xFFFF8000u, 0x4000BFFFu, 0xD4C40000u, 0x12344D5Du}, {0x000000004000BFFFull, 0xFFFFFFFFFFFF8000ull, 0x0000000012344D5Dull, 0xFFFFFFFFD4C40000ull}},
+                    {"C_P_S32_A, C_P_S32_B", kPS32A, kPS32B, kGarbage1, {0x80000000u, 0x7FFFFFFFu, 0xEDCBA988u, 0x091A2B3Bu}, {0x000000007FFFFFFFull, 0xFFFFFFFF80000000ull, 0x00000000091A2B3Bull, 0xFFFFFFFFEDCBA988ull}},
+                    {"C_P_S32_C, C_P_S32_D", kPS32C, kPS32D, kGarbage1, {0x80000000u, 0x3FFFFFFFu, 0xEDCBA988u, 0x12345677u}, {0x000000003FFFFFFFull, 0xFFFFFFFF80000000ull, 0x0000000012345677ull, 0xFFFFFFFFEDCBA988ull}},
+                }},
+            {"PDIVUW", MMI_MMI3, MMI3_PDIVUW, 0, 4, 5, false,
+                MMI_LANE_STATEMENT(PS2_PDIVUW(ctx, GPR_VEC(ctx, 4), GPR_VEC(ctx, 5));),
+                {
+                    {"0, 0", kZero, kZero, nullptr, {}, {0x0000000000000000ull, 0xFFFFFFFFFFFFFFFFull, 0x0000000000000000ull, 0xFFFFFFFFFFFFFFFFull}},
+                    {"1, -1", kOnePair, kNegOne, nullptr, {}, {0x0000000000000001ull, 0x0000000000000000ull, 0x0000000000000001ull, 0x0000000000000000ull}},
+                    {"-1, 0", kNegOne, kZero, nullptr, {}, {0xFFFFFFFFFFFFFFFFull, 0xFFFFFFFFFFFFFFFFull, 0xFFFFFFFFFFFFFFFFull, 0xFFFFFFFFFFFFFFFFull}},
+                    {"-2147483648, -1", kS32MinPair, kNegOne, nullptr, {}, {0xFFFFFFFF80000000ull, 0x0000000000000000ull, 0xFFFFFFFF80000000ull, 0x0000000000000000ull}},
+                    {"-2147483648, 0", kS32MinPair, kZero, nullptr, {}, {0xFFFFFFFF80000000ull, 0xFFFFFFFFFFFFFFFFull, 0xFFFFFFFF80000000ull, 0xFFFFFFFFFFFFFFFFull}},
+                    {"C_GARBAGE1, C_GARBAGE2", kGarbage1, kGarbage2, nullptr, {}, {0x0000000000001337ull, 0x0000000000000000ull, 0x0000000000001339ull, 0x0000000000000000ull}},
+                    {"C_P_S16_A, C_P_S16_B", kPS16A, kPS16B, nullptr, {}, {0xFFFFFFFF80008000ull, 0x0000000000000000ull, 0x0000000012345678ull, 0x0000000000000000ull}},
+                    {"C_P_S32_A, C_P_S32_B", kPS32A, kPS32B, nullptr, {}, {0xFFFFFFFF80000000ull, 0x0000000000000000ull, 0x0000000012345678ull, 0x0000000000000000ull}},
+                    {"C_P_S32_C, C_P_S32_D", kPS32C, kPS32D, nullptr, {}, {0x0000000000000001ull, 0x0000000000000001ull, 0x0000000012345678ull, 0x0000000000000000ull}},
+                }},
+
+            };
+#undef MMI_LANE_STATEMENT
+
+            const auto withoutSpaces = [](const std::string &text) {
+                std::string result;
+                for (char c : text)
+                {
+                    if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
+                        result += c;
+                }
+                return result;
+            };
+            const auto load = [](const uint32_t *words) {
+                return words ? _mm_loadu_si128(reinterpret_cast<const __m128i *>(words)) : _mm_setzero_si128();
+            };
+
+            CodeGenerator gen({}, {});
+            for (const MmiCase &item : cases)
+            {
+                Instruction inst{};
+                inst.isMMI = true;
+                inst.opcode = OPCODE_MMI;
+                inst.function = item.function;
+                inst.sa = static_cast<uint8_t>(item.subfunction);
+                inst.rd = item.rd;
+                inst.rs = item.rs;
+                inst.rt = item.rt;
+
+                const std::string emitted = withoutSpaces(gen.translateInstruction(inst));
+                t.IsTrue(emitted.find(withoutSpaces(item.statement.text)) != std::string::npos,
+                         std::string(item.name) + " should emit the statement this test runs");
+
+                for (const MmiRow &row : item.rows)
+                {
+                    R5900Context ctx{};
+                    ctx.r[3] = load(row.rd);
+                    ctx.r[4] = load(row.rs);
+                    ctx.r[5] = load(row.rt);
+                    ctx.hi = kHiLo[0];
+                    ctx.lo = kHiLo[1];
+                    ctx.hi1 = kHiLo[2];
+                    ctx.lo1 = kHiLo[3];
+
+                    item.statement.run(&ctx);
+
+                    const std::string label = std::string(item.name) + " " + row.inputs;
+                    if (item.checksRd)
+                    {
+                        alignas(16) uint32_t words[4];
+                        _mm_store_si128(reinterpret_cast<__m128i *>(words), ctx.r[3]);
+                        for (int i = 0; i < 4; ++i)
+                            t.Equals(words[i], row.expectedRd[i], label + ": rd word " + std::to_string(i));
+                    }
+                    t.Equals(ctx.hi, row.expectedHiLo[0], label + ": HI0");
+                    t.Equals(ctx.lo, row.expectedHiLo[1], label + ": LO0");
+                    t.Equals(ctx.hi1, row.expectedHiLo[2], label + ": HI1");
+                    t.Equals(ctx.lo1, row.expectedHiLo[3], label + ": LO1");
+                }
+            }
+        });
     });
 }
