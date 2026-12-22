@@ -10,6 +10,12 @@ The runtime library provides the execution environment for recompiled code, incl
 
 Take your decompiled code and place the cpp files on ps2xRuntime/src/runner and header files on ps2xRuntime/include and compile/be happy.
 
+Release builds link with link-time optimization (MSVC `/GL` + `/LTCG`, or the compiler's IPO/ThinLTO). With thousands of generated files the `ps2EntryRunner` link can then need many GB of RAM and take hours. Turn it off with `-DPS2X_ENABLE_LTO=OFF` when configuring (setting `INTERPROCEDURAL_OPTIMIZATION` on the target is not enough):
+
+```bash
+cmake -S . -B out/build -DPS2X_ENABLE_LTO=OFF
+```
+
 ## Vita Build Notes
 
 The Vita runtime uses `Quenom/raylib-5.5-vita` for vita build. I recommend build runtime only.
