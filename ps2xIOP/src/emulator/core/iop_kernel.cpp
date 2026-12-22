@@ -9,6 +9,14 @@ namespace ps2x::iop::detail
 {
     namespace
     {
+        // A thread that calls DelayThread resumes this many cycles after the delay it asked for on the
+        // real IOP kernel: it reads the clock for its alarm 558 instructions after the call, and the alarm
+        // interrupt (intrman, the alarm list, the wake-up, rescheduling) takes 908 more to return into the
+        // thread. Measured by running the kernel's own code instruction by instruction on the IOP RAM of
+        // two PCSX2 save states (both gave the same counts), one cycle per instruction as this emulator
+        // counts them. Code that polls with DelayThread against a hardware timer needs it to drift.
+        constexpr uint64_t kDelayThreadWakeLatencyCycles = 1466u;
+
         uint32_t alignUp(uint32_t value, uint32_t alignment)
         {
             if (alignment <= 1u)
@@ -267,7 +275,7 @@ namespace ps2x::iop::detail
             if (m_currentThread != nullptr)
             {
                 const uint64_t delayCycles = (static_cast<uint64_t>(cpu.gpr[4]) * kIopClockHz + 999'999ull) / 1'000'000ull;
-                delayCurrentUntil(currentCycle + std::max<uint64_t>(delayCycles, 1u), cpu);
+                delayCurrentUntil(currentCycle + std::max<uint64_t>(delayCycles, 1u) + kDelayThreadWakeLatencyCycles, cpu);
             }
             setV0(0);
             return true;
