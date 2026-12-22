@@ -630,6 +630,16 @@ void register_ps2_runtime_kernel_tests()
             t.Equals(semaphore->maxCount, semaParam.max_count, "max_count must be decoded from offset 0x04");
             t.Equals(semaphore->attr, semaParam.attr, "semaphore attr must be decoded from offset 0x10");
             t.Equals(semaphore->option, semaParam.option, "semaphore option must be decoded from offset 0x14");
+
+            constexpr uint32_t K_SEMA_STATUS_ADDR = K_PARAM_ADDR + 0x100u;
+            setRegU32(env.ctx, 4, static_cast<uint32_t>(semaId));
+            setRegU32(env.ctx, 5, K_SEMA_STATUS_ADDR);
+            ReferSemaStatus(env.rdram.data(), &env.ctx, &env.runtime);
+            t.Equals(getRegS32(env.ctx, 2), semaId, "ReferSemaStatus returns the semaphore id on success");
+            EeSemaStatus referred{};
+            std::memcpy(&referred, env.rdram.data() + K_SEMA_STATUS_ADDR, sizeof(referred));
+            t.Equals(referred.count, semaParam.init_count, "ReferSemaStatus reports the current count");
+            t.Equals(referred.max_count, semaParam.max_count, "ReferSemaStatus reports max_count");
         });
 
         tc.Run("EE scheduler selects absolute priority then FIFO", [](TestCase &t)

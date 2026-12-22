@@ -143,7 +143,9 @@ namespace ps2_syscalls
         status->wait_threads = static_cast<int>(semaphore->waiters.size());
         status->attr = semaphore->attr;
         status->option = semaphore->option;
-        setReturnS32(ctx, KE_OK);
+        // Kernel semantics: the semaphore id on success (like WaitSema/PollSema/SignalSema).
+        // Games compare the result against the id before trusting the status block.
+        setReturnS32(ctx, static_cast<int32_t>(getRegU32(ctx, 4)));
     }
 
     void iReferSemaStatus(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
