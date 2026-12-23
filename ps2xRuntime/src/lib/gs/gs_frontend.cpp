@@ -1,5 +1,12 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
+#if defined(PS2X_ENABLE_DX11)
+#include "runtime/gs/dx11/gs_dx11_backend.h"
+#endif
+#if defined(PS2X_ENABLE_OPENGL)
+#include "runtime/gs/gl/gs_gl_backend.h"
+#include "runtime/gs/glhw/gs_gl_hw_backend.h"
+#endif
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
 #include <atomic>
@@ -104,9 +111,47 @@ namespace
     std::atomic<uint32_t> s_debugLocalCopyCount{0};
 }
 
+namespace
+{
+    std::unique_ptr<GSRasterBackend> CreateDefaultRasterBackend(const GSRegisters *regs)
+    {
+#if defined(PS2X_ENABLE_OPENGL)
+        if (IsGlBackendRequestedFromEnv())
+            return CreateGSGlHwBackendFromEnv();
+#endif
+#if defined(PS2X_ENABLE_DX11)
+        return CreateGSRasterBackendFromEnv(regs);
+#else
+        auto cpu = std::make_unique<GSCpuBackend>();
+        if (regs != nullptr) cpu->SetDisplayRegisters(regs);
+        return cpu;
+#endif
+    }
+
+    void BindDisplayRegistersIfSupported(GSRasterBackend *backend, const GSRegisters *regs) noexcept
+    {
+        if (backend == nullptr || regs == nullptr) return;
+        if (auto *cpu = dynamic_cast<GSCpuBackend *>(backend); cpu != nullptr)
+        {
+            cpu->SetDisplayRegisters(regs);
+        }
+#if defined(PS2X_ENABLE_DX11)
+        else if (auto *dx = dynamic_cast<GSDx11Backend *>(backend); dx != nullptr)
+        {
+            dx->SetDisplayRegisters(regs);
+        }
+#endif
+#if defined(PS2X_ENABLE_OPENGL)
+        else if (auto *gl = dynamic_cast<GSGlHwBackend *>(backend); gl != nullptr)
+        {
+            gl->SetDisplayRegisters(regs);
+        }
+#endif
+    }
+}
 
 GS::GS()
-    : m_backend(std::make_unique<GSCpuBackend>())
+    : m_backend(CreateDefaultRasterBackend(nullptr))
 {
     reset();
 }
@@ -117,7 +162,8 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
     m_localMemorySize = vramSize;
     m_privRegs = privRegs;
     if (!m_backend)
-        m_backend = std::make_unique<GSCpuBackend>();
+        m_backend = CreateDefaultRasterBackend(privRegs);
+    BindDisplayRegistersIfSupported(m_backend.get(), privRegs);
     m_backend->Initialize(vram, vramSize);
     reset();
 }

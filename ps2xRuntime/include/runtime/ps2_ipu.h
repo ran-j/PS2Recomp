@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <vector>
+#include "runtime/ps2_ipu_ffmpeg.h"
 
 // Image Processing Unit: MPEG-1/2 intra decoding and colour conversion fed through the
 // IPU FIFOs (0x10007000/0x10007010) or the toIPU/fromIPU DMA channels.
@@ -122,4 +124,6 @@ private:
     uint32_t m_threshold1 = 0;
     std::array<int32_t, 3> m_dcPred{};
     int32_t m_quantizerScale = 0;
+    // 可选 FFmpeg 宏块加速后端（默认关闭，不持有 FIFO 状态，不影响 NeedInput 回滚）
+    ps2x::Ps2IpuFfmpegAccel m_ffmpegAccel;
 };

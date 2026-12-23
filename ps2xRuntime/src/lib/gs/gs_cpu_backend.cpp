@@ -1,4 +1,5 @@
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/gs_capture_hook.h"
 #include "ThreadNaming.h"
 #include "runtime/gs/ps2_gs_common.h"
 #include "runtime/gs/ps2_gs_psmct16.h"
@@ -8,6 +9,8 @@
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/ps2_memory.h"
 #include "ps2_log.h"
+#include "gs_cpu_dirty_present.h"
+#include "gs_cpu_opt_helpers.h"
 #include <atomic>
 #include <algorithm>
 #include <chrono>
@@ -1870,6 +1873,14 @@ void GSCpuBackend::InitializeNow(uint8_t *vram, uint32_t vramSize)
     ClearPendingUnlocked();
     m_vram = vram;
     m_vramSize = vramSize;
+    // R6-D8：一次性解析 env 并绑定函数指针分派表；必须同时满足总闸 PS2X_CPU_AVX2、
+    // 内核闸 PS2X_CPU_AVX2_KERNEL=1 与 CPUID.7 EBX bit5 + XCR0 探测，否则全部回退标量。
+    const ps2x::gs::cpu::GSCpuOptConfig optCfg = ps2x::gs::cpu::LoadCpuOptConfigFromEnvOnce();
+    const ps2x::gs::cpu::GSCpuAvx2KernelTable kernels =
+        ps2x::gs::cpu::ResolveCpuAvx2KernelTable(optCfg.enableAvx2SpanFill);
+    m_cpuAvx2 = kernels.usingAvx2;
+    m_fillCt32Span32 = kernels.fillCt32Span32;
+    m_blendLinearRgba8Span32 = kernels.blendLinearRgba8Span32;
     ResetUnlocked();
 }
 
@@ -1893,6 +1904,30 @@ void GSCpuBackend::ResetUnlocked()
     m_localToHostBuffer.clear();
     m_localToHostReadPos = 0u;
     m_uploadCarryBytes = 0u;
+
+    // 仅在活后端初始化/重置时解析一次开关，禁止在 Submit/Present 热路径调 getenv。
+    const bool reqBookkeeping = ps2x::gs::cpu::LoadCpuDirtyPresentEnabledFromEnv();
+    const bool reqRead = ps2x::gs::cpu::LoadCpuDirtyPresentReadEnabledFromEnv();
+    m_dirtyPresentEnabled = reqBookkeeping;
+    // 读侧行级解码强依赖写侧簿记；若仅设 READ=1 而未开 PRESENT=1，强制回退全帧防残影。
+    m_dirtyPresentReadEnabled = reqBookkeeping && reqRead;
+
+    if (!m_liveDirtyDelta)
+        m_liveDirtyDelta = std::make_unique<ps2x::gs::cpu::GSDirtyDelta>();
+    m_liveDirtyDelta->SetFullInvalidate();
+    {
+        std::lock_guard<std::mutex> capLock(m_captureMutex);
+        if (!m_capturedDirtyDelta)
+            m_capturedDirtyDelta = std::make_unique<ps2x::gs::cpu::GSDirtyDelta>();
+        m_capturedDirtyDelta->SetFullInvalidate();
+    }
+    {
+        std::lock_guard<std::mutex> presLock(m_presentCacheMutex);
+        if (!m_dirtyPresent)
+            m_dirtyPresent = std::make_unique<ps2x::gs::cpu::GSCpuDirtyPresentCache>();
+        m_dirtyPresent->SetEnabled(m_dirtyPresentEnabled);
+        m_dirtyPresent->InvalidateAll();
+    }
 }
 
 void GSCpuBackend::SubmitNow(const GSPrimitiveBatch &batch)
@@ -1905,6 +1940,46 @@ void GSCpuBackend::SubmitNow(const GSPrimitiveBatch &batch)
         gsStats().prims[batch.state.prim.type & 7u].fetch_add(1u, std::memory_order_relaxed);
         if (batch.state.prim.tme)
             gsStats().texturedPrims.fetch_add(1u, std::memory_order_relaxed);
+    }
+    // R6-6：记录本图元触及的行（活后端脏行增量 m_liveDirtyDelta）。
+    // 扣减 xyoffset（12.4 定点，与 glhw 同口径 float*(1/16)），floor/ceil 取整，按 scissor.y0..y1 裁剪；
+    // NaN 顶点回退到 scissor 整段；不相交则跳过。base 按块单位（fbp<<5）传入。
+    if (m_dirtyPresentEnabled && m_liveDirtyDelta)
+    {
+        const float ofyPx = static_cast<float>(batch.state.context.xyoffset.ofy) * (1.0f / 16.0f);
+        float rawMin = std::numeric_limits<float>::max();
+        float rawMax = std::numeric_limits<float>::lowest();
+        bool hasNan = false;
+        for (uint32_t vi = 0u; vi < batch.vertexCount; ++vi)
+        {
+            if (std::isnan(batch.vertices[vi].y))
+            {
+                hasNan = true;
+                break;
+            }
+            const float screenY = static_cast<float>(batch.vertices[vi].y) - ofyPx;
+            rawMin = std::min(rawMin, screenY);
+            rawMax = std::max(rawMax, screenY);
+        }
+        const int32_t scY0 = static_cast<int32_t>(batch.state.context.scissor.y0);
+        const int32_t scY1 = static_cast<int32_t>(batch.state.context.scissor.y1);
+        int32_t yMin = hasNan ? scY0 : static_cast<int32_t>(std::floor(rawMin));
+        int32_t yMax = hasNan ? scY1 : static_cast<int32_t>(std::ceil(rawMax));
+        if (yMax >= scY0 && yMin <= scY1)
+        {
+            yMin = std::max(yMin, scY0);
+            yMax = std::min(yMax, scY1);
+            if (yMin >= 0 && yMin <= yMax)
+            {
+                const uint32_t fbpBlocks = batch.state.context.frame.fbp << 5u;
+                const uint32_t fbwNorm = std::max<uint32_t>(batch.state.context.frame.fbw, 1u);
+                m_liveDirtyDelta->RecordFrameRows(fbpBlocks,
+                                                   fbwNorm,
+                                                   batch.state.context.frame.psm,
+                                                   static_cast<uint32_t>(yMin),
+                                                   static_cast<uint32_t>(yMax));
+            }
+        }
     }
     if (RasterParticipants() > 1u)
         QueuePrimitive(batch);
@@ -2068,7 +2143,8 @@ void GSCpuBackend::WriteVramNow(uint32_t psm, uint32_t base, uint32_t bw, uint32
     WriteVramUnlocked(psm, base, bw, x, y, value);
 }
 
-void GSCpuBackend::WriteVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
+void GSCpuBackend::WriteVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value,
+                                     bool recordDirty)
 {
     if (!m_vram)
         return;
@@ -2077,6 +2153,9 @@ void GSCpuBackend::WriteVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, u
         spanHasPage(pageSpan(base, bw, psm, x, y, x, y), livePage / GSMem::TexturePageCache::kPageSize))
         m_texturePageCache.Snapshot(m_vram);
     m_writeVramFuncs[psm & 0x3Fu](m_vram, base, bw, x, y, value);
+    // 批量传输已按目的矩形一次性记脏，内循环传 recordDirty=false 避免逐像素重复记账。
+    if (recordDirty && m_dirtyPresentEnabled && m_liveDirtyDelta)
+        m_liveDirtyDelta->RecordFrameRows(base, std::max<uint32_t>(bw, 1u), static_cast<uint8_t>(psm), y, y);
 }
 
 void GSCpuBackend::SnapshotVramNow(std::vector<uint8_t> &out) const
@@ -2094,6 +2173,7 @@ void GSCpuBackend::SnapshotVramNow(std::vector<uint8_t> &out) const
 
 void GSCpuBackend::CaptureFrameNow(const GSPresentationRequest &display)
 {
+    ps2x::gs::cpu::GSDirtyDelta takenDelta;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         FlushPendingUnlocked(FlushReason::Capture);
@@ -2101,10 +2181,49 @@ void GSCpuBackend::CaptureFrameNow(const GSPresentationRequest &display)
             return;
         m_captureScratch.resize(m_vramSize);
         std::memcpy(m_captureScratch.data(), m_vram, m_vramSize);
+        // 与 VRAM 快照在同一 m_mutex 临界区内抽走写侧增量，确保增量与该 vblank 帧严格对齐。
+        if (m_dirtyPresentEnabled && m_liveDirtyDelta)
+        {
+            takenDelta = *m_liveDirtyDelta;
+            m_liveDirtyDelta->Clear();
+        }
     }
     std::lock_guard<std::mutex> lock(m_captureMutex);
     m_capturedVram.swap(m_captureScratch);
     m_capturedDisplay = display;
+    if (m_dirtyPresentEnabled)
+    {
+        if (!m_capturedDirtyDelta)
+            m_capturedDirtyDelta = std::make_unique<ps2x::gs::cpu::GSDirtyDelta>();
+        // 连续多次 vblank 捕获未消费时合并增量，防止中间帧脏行丢失。
+        m_capturedDirtyDelta->MergeFrom(takenDelta);
+    }
+}
+
+void GSCpuBackend::BindSnapshotMemoryView(uint8_t *vram, uint32_t vramSize) noexcept
+{
+    // 无状态解码视图：不触发 ResetUnlocked、不重读环境变量、不清空活后端簿记。
+    m_vram = vram;
+    m_vramSize = vramSize;
+}
+
+void GSCpuBackend::SnapshotVramAndTakeDirtyNow(std::vector<uint8_t> &out,
+                                               ps2x::gs::cpu::GSDirtyDelta &outDelta)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    FlushPendingUnlocked(FlushReason::Readback);
+    if (!m_vram || m_vramSize == 0u)
+    {
+        out.clear();
+        return;
+    }
+    out.resize(m_vramSize);
+    std::memcpy(out.data(), m_vram, m_vramSize);
+    if (m_dirtyPresentEnabled && m_liveDirtyDelta)
+    {
+        outDelta.MergeFrom(*m_liveDirtyDelta);
+        m_liveDirtyDelta->Clear();
+    }
 }
 
 GSTransferSnapshot GSCpuBackend::GetTransferSnapshotNow() const
@@ -3858,13 +3977,26 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
         break;
     }
 
+    // R6-6：Host→Local 上传整块目的矩形先按行记脏；内循环 WriteVramUnlocked 传 recordDirty=false。
+    if (m_dirtyPresentEnabled && m_liveDirtyDelta)
+    {
+        const uint32_t dsay = m_transfer.trxpos.dsay;
+        const uint32_t rrh = m_transfer.trxreg.rrh;
+        const bool validRect = (rrh > 0u) && (dsay < ps2x::gs::cpu::kCpuMaxScanlines) &&
+                               (rrh <= ps2x::gs::cpu::kCpuMaxScanlines - dsay);
+        if (validRect)
+            m_liveDirtyDelta->RecordFrameRows(dbp << 5u, dbw, dpsm, dsay, dsay + rrh - 1u);
+        else
+            m_liveDirtyDelta->SetFullInvalidate();
+    }
+
     if (bytesPerPixel != 0u)
     {
         auto writeDirectPixel = [&](const uint8_t *bytes)
         {
             uint32_t value = 0u;
             std::memcpy(&value, bytes, bytesPerPixel);
-            WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, value);
+            WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, value, /*recordDirty=*/false);
             advancePixel(1u);
         };
 
@@ -3900,7 +4032,7 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
         {
         case GS_PSM_T8:
         case GS_PSM_T8H:
-            WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, data[offset++]);
+            WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, data[offset++], /*recordDirty=*/false);
             advancePixel(1u);
             break;
         case GS_PSM_T4:
@@ -3912,14 +4044,14 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
             WriteVramUnlocked(dpsm, dbp, dbw,
                               dsax + column,
                               m_transfer.trxpos.dsay + row,
-                              packed & 0x0Fu);
+                              packed & 0x0Fu, /*recordDirty=*/false);
             if (firstPixel + 1u < m_transferState.totalPixels)
             {
                 const bool wraps = column + 1u >= rrw;
                 WriteVramUnlocked(dpsm, dbp, dbw,
                                   dsax + (wraps ? column + 1u - rrw : column + 1u),
                                   m_transfer.trxpos.dsay + (wraps ? row + 1u : row),
-                                  (packed >> 4u) & 0x0Fu);
+                                  (packed >> 4u) & 0x0Fu, /*recordDirty=*/false);
             }
             advancePixel(std::min<uint32_t>(2u, m_transferState.totalPixels - firstPixel));
             break;
@@ -3944,6 +4076,22 @@ void GSCpuBackend::PerformLocalToLocalTransfer()
         return;
     }
 
+    const uint32_t dbp = m_transfer.bitbltbuf.dbp;
+    const uint32_t dbw = std::max<uint32_t>(m_transfer.bitbltbuf.dbw, 1u);
+    const uint8_t dpsm = m_transfer.bitbltbuf.dpsm;
+    const uint32_t dsay = m_transfer.trxpos.dsay;
+
+    // R6-6：Local→Local 拷贝无论 dir 翻转与否，写入行集均为 [dsay, dsay + rrh - 1]；越界全量失效兜底。
+    if (m_dirtyPresentEnabled && m_liveDirtyDelta)
+    {
+        const bool validRect = (dsay < ps2x::gs::cpu::kCpuMaxScanlines) &&
+                               (rrh <= ps2x::gs::cpu::kCpuMaxScanlines - dsay);
+        if (validRect)
+            m_liveDirtyDelta->RecordFrameRows(dbp << 5u, dbw, dpsm, dsay, dsay + rrh - 1u);
+        else
+            m_liveDirtyDelta->SetFullInvalidate();
+    }
+
     for (uint32_t pixel = 0; pixel < total; ++pixel)
     {
         uint32_t x = pixel % rrw;
@@ -3958,12 +4106,13 @@ void GSCpuBackend::PerformLocalToLocalTransfer()
                                                 std::max<uint32_t>(m_transfer.bitbltbuf.sbw, 1u),
                                                 x + m_transfer.trxpos.ssax,
                                                 y + m_transfer.trxpos.ssay);
-        WriteVramUnlocked(m_transfer.bitbltbuf.dpsm,
-                          m_transfer.bitbltbuf.dbp,
-                          std::max<uint32_t>(m_transfer.bitbltbuf.dbw, 1u),
+        WriteVramUnlocked(dpsm,
+                          dbp,
+                          dbw,
                           x + m_transfer.trxpos.dsax,
-                          y + m_transfer.trxpos.dsay,
-                          value);
+                          y + dsay,
+                          value,
+                          /*recordDirty=*/false);
     }
 
     m_transferState.copiedPixels = total;
@@ -4076,6 +4225,9 @@ bool GSCpuBackend::ClearFramebufferNow(const GSContext &context, uint32_t rgba)
     if (context.frame.psm != GS_PSM_CT32 && context.frame.psm != GS_PSM_CT24 && context.frame.psm != GS_PSM_CT16 &&
         context.frame.psm != GS_PSM_CT16S)
         return false;
+    // R6-6：记录清屏触及的行（活后端脏行增量）。
+    if (m_dirtyPresentEnabled && m_liveDirtyDelta)
+        m_liveDirtyDelta->RecordFrameRows(fbp, fbw, context.frame.psm, y0, y1);
     // WriteVramUnlocked snapshots the texture cache's live page before the first write to it. A row writes
     // exactly the pages of its span and the live page keeps its bytes until then, so checking every row up
     // front is the same, and leaves the rows free to be written directly and in parallel.
@@ -4128,20 +4280,35 @@ bool GSCpuBackend::CopyFrameToHostRgba(const GSFrameReg &frame,
                                        bool useLocalMemoryLayout,
                                        bool frameBaseIsPages,
                                        uint32_t sourceOriginX,
-                                       uint32_t sourceOriginY) const
+                                       uint32_t sourceOriginY,
+                                       const ps2x::gs::cpu::GSDirtyScanlineMask *rowsToDecode,
+                                       uint32_t *outDecodedRows) const
 {
     if (!m_vram || m_vramSize == 0u)
         return false;
 
-    outPixels.assign(kHostFrameWidth * kHostFrameHeight * 4u, 0u);
+    const bool partialDecode = (rowsToDecode != nullptr && !rowsToDecode->fullFrame);
+    const size_t expectedBytes = static_cast<size_t>(kHostFrameWidth) * kHostFrameHeight * 4u;
+    if (!partialDecode || outPixels.size() != expectedBytes)
+    {
+        // 全帧解码或首帧槽未就绪：清零宿主缓冲，避免残留。
+        outPixels.assign(expectedBytes, 0u);
+    }
+
     const uint32_t baseBytes = frameBaseIsPages ? frame.fbp * 8192u : frame.fbp * 256u;
     const uint32_t basePtr = frameBaseIsPages ? GSInternal::framePageBaseToBlock(frame.fbp) : frame.fbp;
     const uint32_t fbw = frame.fbw ? frame.fbw : kHostFrameWidth / 64u;
     const uint32_t bytesPerPixel = (frame.psm == GS_PSM_CT16 || frame.psm == GS_PSM_CT16S) ? 2u : 4u;
     const uint32_t stride = fbw * 64u * bytesPerPixel;
+    uint32_t decodedRows = 0u;
 
     for (uint32_t y = 0; y < height; ++y)
     {
+        // 行级跳过：未脏行直接保留持久槽中的上一帧 RGBA 内容。
+        if (partialDecode && !rowsToDecode->TestRow(y))
+            continue;
+        ++decodedRows;
+
         uint8_t *dst = outPixels.data() + y * kHostFrameWidth * 4u;
         for (uint32_t x = 0; x < width; ++x)
         {
@@ -4195,15 +4362,19 @@ bool GSCpuBackend::CopyFrameToHostRgba(const GSFrameReg &frame,
             }
         }
     }
+    if (outDecodedRows)
+        *outDecodedRows = decodedRows;
     return true;
 }
 
 PresentationFrame GSCpuBackend::Present(const GSPresentationRequest &request)
 {
+    ps2x::GsCaptureHookScope captureScope;
     // Snapshot local memory under the backend lock, then perform the expensive
     // display conversion without holding the producer-side raster lock.
     thread_local std::vector<uint8_t> snapshot;
     GSPresentationRequest shown = request;
+    ps2x::gs::cpu::GSDirtyDelta frameDirtyDelta;
     bool behind = false;
     if (m_async)
     {
@@ -4212,12 +4383,6 @@ PresentationFrame GSCpuBackend::Present(const GSPresentationRequest &request)
     }
     bool captured = false;
     {
-        // The capture taken at this vblank pairs the display registers with the memory the game had
-        // finished drawing by then. Live memory races the EE: between building the request and copying
-        // VRAM, the game can clear the buffer DISPFB still names (it clears the next draw buffer before
-        // moving DISPFB off it), which showed as a black frame every few seconds in Mana Khemia's maps.
-        // Only when nothing was queued since the vblank is live memory still the vblank state, unless
-        // the GS thread is behind, in which case the previous capture is the newest consistent frame.
         std::lock_guard<std::mutex> lock(m_captureMutex);
         const bool captureIsCurrent = !m_capturedVram.empty() && m_capturedDisplay.vsyncTick == request.vsyncTick;
         if (!m_capturedVram.empty() && (captureIsCurrent || behind))
@@ -4232,27 +4397,109 @@ PresentationFrame GSCpuBackend::Present(const GSPresentationRequest &request)
             shown.bgcolor = m_capturedDisplay.bgcolor;
             shown.vsyncTick = m_capturedDisplay.vsyncTick;
             captured = true;
+            if (m_dirtyPresentEnabled && m_capturedDirtyDelta)
+            {
+                frameDirtyDelta = *m_capturedDirtyDelta;
+                m_capturedDirtyDelta->Clear();
+            }
+        }
+        else if (m_dirtyPresentEnabled && m_capturedDirtyDelta)
+        {
+            // 非捕获路径：把之前未消费的捕获增量并入，防止同步/异步切换时漏脏行。
+            frameDirtyDelta = *m_capturedDirtyDelta;
+            m_capturedDirtyDelta->Clear();
         }
     }
     if (!captured)
-        SnapshotVramNow(snapshot);
+        SnapshotVramAndTakeDirtyNow(snapshot, frameDirtyDelta);
     if (snapshot.empty())
         return {};
 
+    // snapshotBackend 仅作无状态 swizzle 解码器，权威簿记留在活后端 m_dirtyPresent 中。
     thread_local GSCpuBackend snapshotBackend;
-    snapshotBackend.Initialize(snapshot.data(), static_cast<uint32_t>(snapshot.size()));
-    return snapshotBackend.PresentFromLocalMemory(shown);
+    snapshotBackend.BindSnapshotMemoryView(snapshot.data(), static_cast<uint32_t>(snapshot.size()));
+
+    PresentationFrame result{};
+    {
+        std::lock_guard<std::mutex> presLock(m_presentCacheMutex);
+        result = snapshotBackend.PresentFromLocalMemory(
+            shown,
+            m_dirtyPresentEnabled ? m_dirtyPresent.get() : nullptr,
+            m_dirtyPresentEnabled ? &frameDirtyDelta : nullptr,
+            m_dirtyPresentReadEnabled);
+    } // 释放 m_presentCacheMutex 后再触发录像/截图
+    if (captureScope.isOutermost())
+    {
+        ps2x::GsCaptureHook::instance().onPresentFrame(result);
+    }
+    return result;
 }
 
-PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationRequest &request)
+namespace
 {
+    struct DirtyPresentStats
+    {
+        std::atomic<uint64_t> frames{0u};
+        std::atomic<uint64_t> fullFrames{0u};
+        std::atomic<uint64_t> totalRows{0u};
+        std::atomic<uint64_t> decodedRows{0u};
+        std::atomic<uint64_t> decodeNs{0u};
+        std::chrono::steady_clock::time_point lastPrint = std::chrono::steady_clock::now();
+    };
+
+    void recordDirtyPresentStats(bool fullFrame, uint32_t totalRows, uint32_t decodedRows, uint64_t decodeNs)
+    {
+        static const bool enabled = ps2x::gs::cpu::LoadCpuDirtyPresentStatsEnabledFromEnv() || gsStatsEnabled();
+        if (!enabled)
+            return;
+        static DirtyPresentStats s;
+        s.frames.fetch_add(1u, std::memory_order_relaxed);
+        if (fullFrame)
+            s.fullFrames.fetch_add(1u, std::memory_order_relaxed);
+        s.totalRows.fetch_add(totalRows, std::memory_order_relaxed);
+        s.decodedRows.fetch_add(decodedRows, std::memory_order_relaxed);
+        s.decodeNs.fetch_add(decodeNs, std::memory_order_relaxed);
+
+        const auto now = std::chrono::steady_clock::now();
+        const double sec = std::chrono::duration<double>(now - s.lastPrint).count();
+        if (sec < 5.0)
+            return;
+        s.lastPrint = now;
+        const uint64_t frames = s.frames.exchange(0u, std::memory_order_relaxed);
+        if (frames == 0u)
+            return;
+        const uint64_t full = s.fullFrames.exchange(0u, std::memory_order_relaxed);
+        const uint64_t totR = s.totalRows.exchange(0u, std::memory_order_relaxed);
+        const uint64_t decR = s.decodedRows.exchange(0u, std::memory_order_relaxed);
+        const uint64_t ns = s.decodeNs.exchange(0u, std::memory_order_relaxed);
+        std::fprintf(stderr,
+                     "[gsdirty] frames=%llu full=%llu avg_decoded_rows=%.1f/%.1f (%.1f%%) avg_present_decode_ms=%.3f\n",
+                     static_cast<unsigned long long>(frames),
+                     static_cast<unsigned long long>(full),
+                     static_cast<double>(decR) / static_cast<double>(frames),
+                     static_cast<double>(totR) / static_cast<double>(frames),
+                     totR ? (100.0 * static_cast<double>(decR) / static_cast<double>(totR)) : 0.0,
+                     (static_cast<double>(ns) * 1e-6) / static_cast<double>(frames));
+    }
+}
+
+PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationRequest &request,
+                                                       ps2x::gs::cpu::GSCpuDirtyPresentCache *dirtyCache,
+                                                       const ps2x::gs::cpu::GSDirtyDelta *dirtyDelta,
+                                                       bool enableDirtyRead)
+{
+    const auto t0 = std::chrono::steady_clock::now();
     PresentationFrame result{};
     const GSPmodeState pmode = decodePmode(request.pmode);
     const GSSmode2State smode2 = decodeSMode2(request.smode2);
+    const uint8_t interlaceMode = static_cast<uint8_t>(request.smode2 & 0x3ull);
     // In interlaced field mode (SMODE2 INT=1, FFMD=0) each field reads alternate lines of the same
     // full-height buffer and a TV shows both, so the host presents the whole buffer instead of
     // line-doubling one field, which halved the vertical resolution.
     (void)smode2;
+    // 写侧簿记开启时，即便本帧回退全帧也先合入 delta，保证其余槽的脏状态持续累积不丢失。
+    if (dirtyCache && dirtyDelta)
+        dirtyCache->ApplyDirtyDelta(*dirtyDelta);
     const GSFrameReg displayFrame1 = decodeDisplayFrame(request.dispfb1);
     const GSFrameReg displayFrame2 = decodeDisplayFrame(request.dispfb2);
     const GSDisplayReadOrigin origin1 = decodeDisplayReadOrigin(request.dispfb1);
@@ -4265,12 +4512,16 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
     if (!valid1 && !valid2)
         return result;
 
+    uint32_t decodedRowsTotal = 0u;
+    bool decodedFullFrame = true;
+
     auto copySource = [&](const GSFrameReg &displayFrame,
                           const GSDisplayReadOrigin &origin,
                           uint32_t width,
                           uint32_t height,
                           bool allowPreferred,
                           bool preserveAlpha,
+                          bool allowDirtySlot,
                           GSFrameReg &selected,
                           std::vector<uint8_t> &pixels,
                           bool &usedPreferred) -> bool
@@ -4278,14 +4529,68 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
         selected = displayFrame;
         pixels.clear();
         usedPreferred = false;
+
+        auto tryCopyWithOptionalDirty = [&](const GSFrameReg &srcFrame,
+                                            bool baseIsPages,
+                                            uint32_t srcOx,
+                                            uint32_t srcOy,
+                                            std::vector<uint8_t> &dstPixels) -> bool
+        {
+            // 分派点：仅当 PS2X_CPU_DIRTY_PRESENT=1 且 PS2X_CPU_DIRTY_PRESENT_READ=1 时启用行级解码。
+            if (enableDirtyRead && allowDirtySlot && dirtyCache && dirtyCache->IsEnabled())
+            {
+                ps2x::gs::cpu::GSCpuPresentCacheKey key{};
+                key.fbp = baseIsPages ? GSInternal::framePageBaseToBlock(srcFrame.fbp) : srcFrame.fbp;
+                key.fbw = srcFrame.fbw ? srcFrame.fbw : (kHostFrameWidth / 64u);
+                key.psm = srcFrame.psm;
+                key.alphaNormalize = preserveAlpha ? 0u : 1u;
+                key.dualCrt = 0u;
+                key.interlaceMode = interlaceMode;
+                key.dbx = srcOx;
+                key.dby = srcOy;
+                key.width = width;
+                key.height = height;
+                key.hostWidth = kHostFrameWidth;
+                key.hostHeight = kHostFrameHeight;
+                key.bgcolor = request.bgcolor;
+                key.pmode = request.pmode;
+
+                ps2x::gs::cpu::GSDirtyScanlineMask rowsMask{};
+                if (auto *slot = dirtyCache->BeginPresentSlot(key, rowsMask))
+                {
+                    uint32_t decRows = 0u;
+                    if (!CopyFrameToHostRgba(srcFrame, width, height, slot->rgba, preserveAlpha, true,
+                                             baseIsPages, srcOx, srcOy, &rowsMask, &decRows))
+                    {
+                        dirtyCache->AbortPresentSlot(slot);
+                        return false;
+                    }
+                    // 解码写回 slot->rgba 成功后原子清位。
+                    dirtyCache->CommitPresentSlot(slot);
+                    decodedRowsTotal += decRows;
+                    decodedFullFrame = rowsMask.fullFrame;
+                    dstPixels = slot->rgba;
+                    return true;
+                }
+            }
+            // 旧全帧解码路径（默认分支，行为零改动）。
+            uint32_t decRows = 0u;
+            if (!CopyFrameToHostRgba(srcFrame, width, height, dstPixels, preserveAlpha, true,
+                                     baseIsPages, srcOx, srcOy, nullptr, &decRows))
+                return false;
+            decodedRowsTotal += decRows;
+            decodedFullFrame = true;
+            return true;
+        };
+
         if (allowPreferred && request.hasPreferredSource && request.preferredDestFbp == displayFrame.fbp &&
             (request.preferredSource.fbw != 0u || request.preferredSource.fbp != displayFrame.fbp) &&
-            CopyFrameToHostRgba(request.preferredSource, width, height, pixels, preserveAlpha, true, false, 0u, 0u))
+            tryCopyWithOptionalDirty(request.preferredSource, false, 0u, 0u, pixels))
         {
             selected = request.preferredSource;
             usedPreferred = true;
         }
-        if (pixels.empty() && !CopyFrameToHostRgba(displayFrame, width, height, pixels, preserveAlpha, true, true, origin.x, origin.y))
+        if (pixels.empty() && !tryCopyWithOptionalDirty(displayFrame, true, origin.x, origin.y, pixels))
             return false;
 
         if (!usedPreferred && displayFrame.fbp == 0u && countNonBlackPixels(pixels, width, height) == 0u)
@@ -4295,12 +4600,13 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
                 if (candidate.fbp == selected.fbp && candidate.fbw == selected.fbw && candidate.psm == selected.psm)
                     continue;
                 std::vector<uint8_t> candidatePixels;
-                if (!CopyFrameToHostRgba(candidate, width, height, candidatePixels, preserveAlpha, true, true, 0u, 0u))
+                if (!CopyFrameToHostRgba(candidate, width, height, candidatePixels, preserveAlpha, true, true, 0u, 0u, nullptr, nullptr))
                     continue;
                 if (countNonBlackPixels(candidatePixels, width, height) == 0u)
                     continue;
                 selected = candidate;
                 pixels.swap(candidatePixels);
+                decodedFullFrame = true;
                 break;
             }
         }
@@ -4312,8 +4618,9 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
         GSFrameReg selected1{}, selected2{};
         std::vector<uint8_t> crt1, crt2;
         bool preferred1 = false, preferred2 = false;
-        if (copySource(displayFrame1, origin1, width1, height1, false, true, selected1, crt1, preferred1) &&
-            copySource(displayFrame2, origin2, width2, height2, false, true, selected2, crt2, preferred2))
+        // 双 CRT 合成保守走全帧解码（allowDirtySlot=false）。
+        if (copySource(displayFrame1, origin1, width1, height1, false, true, false, selected1, crt1, preferred1) &&
+            copySource(displayFrame2, origin2, width2, height2, false, true, false, selected2, crt2, preferred2))
         {
             result.width = std::max(width1, width2);
             result.height = std::max(height1, height2);
@@ -4347,6 +4654,9 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
             normalizePresentationAlpha(result.pixels, result.width, result.height);
             result.displayFbp = displayFrame1.fbp;
             result.sourceFbp = selected1.fbp;
+            const uint64_t elapsedNs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+            recordDirtyPresentStats(true, result.height, decodedRowsTotal, elapsedNs);
             return result;
         }
     }
@@ -4356,10 +4666,15 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
     result.width = valid1 ? width1 : width2;
     result.height = valid1 ? height1 : height2;
     GSFrameReg selected = displayFrame;
-    if (!copySource(displayFrame, origin, result.width, result.height, true, false, selected, result.pixels, result.usedPreferred))
+    if (!copySource(displayFrame, origin, result.width, result.height, true, false, true, selected, result.pixels, result.usedPreferred))
         return {};
-    normalizePresentationAlpha(result.pixels, result.width, result.height);
+    // 单 CRT 路径 preserveAlpha=false 已在 CopyFrameToHostRgba 中把解码行 alpha 置 255，干净行沿用上帧 255。
+    if (decodedFullFrame)
+        normalizePresentationAlpha(result.pixels, result.width, result.height);
     result.displayFbp = displayFrame.fbp;
     result.sourceFbp = selected.fbp;
+    const uint64_t elapsedNs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    recordDirtyPresentStats(decodedFullFrame, result.height, decodedRowsTotal, elapsedNs);
     return result;
 }

@@ -2,6 +2,8 @@
 
 #include "ps2_runtime.h"
 
+namespace ps2x::feedback { class RecompFeedbackEngine; }
+
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -279,6 +281,10 @@ public:
     EeScheduler &operator=(const EeScheduler &) = delete;
 
     void reset(uint8_t *rdram, const R5900Context &mainContext);
+    // 反馈引擎绑定/切片预算异步下发/SMC 脏标记（关闭反馈时 m_feedback=nullptr，热路径单次判空）
+    void setFeedbackEngine(ps2x::feedback::RecompFeedbackEngine *engine) noexcept;
+    void setPendingFeedbackSliceBudget(uint32_t budget) noexcept;
+    void markSmcDirty() noexcept;
     void run();
     void requestStop();
     void postEvent(EeEvent event);
@@ -440,6 +446,12 @@ private:
     std::atomic<bool> m_guestExecuting{false};
     std::atomic<bool> m_stopRequested{false};
     std::atomic<bool> m_checkpointPending{false};
+    ps2x::feedback::RecompFeedbackEngine *m_feedback = nullptr; // 关闭时 nullptr，热路径单次判空
+    std::atomic<uint32_t> m_pendingSliceBudget{1024u};
+    uint32_t m_activeSliceBudget = 1024u;
+    uint32_t m_sliceBudgetRemaining = 1024u;
+    uint32_t m_sliceEntryCop0Status = 0u;
+    std::atomic<bool> m_smcDirty{false};
     uint32_t m_debugPublishCountdown = 0u;
 
     mutable std::mutex m_eventMutex;

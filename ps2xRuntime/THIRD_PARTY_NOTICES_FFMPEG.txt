@@ -1,0 +1,19 @@
+FFmpeg Runtime Library Notice (LGPL v2.1+)
+==========================================
+
+This application dynamically links to unmodified shared libraries from FFmpeg
+(avcodec, avformat, avutil, swresample, swscale) licensed under the GNU Lesser
+General Public License (LGPL) version 2.1 or later.
+
+- Prebuilt binary source:
+  https://github.com/System233/ffmpeg-msvc-prebuilt (tag: n7.1-241205, variant: lgpl-amd64-shared)
+- Upstream FFmpeg source code:
+  https://ffmpeg.org/download.html
+- Full LGPL v2.1 license text:
+  https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
+
+Compliance Notes:
+1. No GPL-only or non-free components (such as libx264, libx265, or libfdk-aac)
+   are statically linked or required by this build.
+2. Users may replace the FFmpeg shared DLLs alongside ps2EntryRunner.exe with
+   ABI-compatible LGPL builds of FFmpeg 7.x.

@@ -1,4 +1,5 @@
 #include "runtime/ps2_ipu.h"
+#include "runtime/ps2_ffmpeg_config.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1093,6 +1094,22 @@ void Ps2Ipu::inverseDct(const int16_t *coefficients, uint8_t *destination, int s
 void Ps2Ipu::emitMacroblock(const uint8_t *luma, const uint8_t *cb, const uint8_t *cr, bool rgb16, bool dither)
 {
     static constexpr int kDither[4][4] = {{-4, 0, -3, 1}, {2, -2, 3, -1}, {-3, 1, -4, 0}, {3, -1, 2, -2}};
+    const auto &ffCfg = ps2x::getFfmpegRuntimeConfig();
+
+    // 仅在 32-bit RGBA 且未设置 TH0/TH1 透明阈值时允许进入 FFmpeg 快路径；
+    // RGB5A1 抖动与 TH0/TH1 属于 PS2 IPU 专有语义，始终走手写路径。
+    const bool canUseFfmpegFast = ffCfg.ipuFfmpegDecode && !rgb16 && m_threshold0 == 0u && m_threshold1 == 0u;
+    if (canUseFfmpegFast && !ffCfg.ipuFfmpegAbVerify)
+    {
+        uint8_t fastPixels[1024];
+        if (m_ffmpegAccel.convertMacroblockRgba32(luma, cb, cr, fastPixels))
+        {
+            m_output.insert(m_output.end(), fastPixels, fastPixels + sizeof(fastPixels));
+            return;
+        }
+    }
+
+    // 原有手写路径（作为默认路径、回退路径以及 A/B 基准路径）
     uint8_t pixels[1024];
     uint8_t *out = pixels;
     for (int y = 0; y < 16; ++y)
@@ -1136,5 +1153,18 @@ void Ps2Ipu::emitMacroblock(const uint8_t *luma, const uint8_t *cb, const uint8_
             *out++ = static_cast<uint8_t>(packed >> 8u);
         }
     }
+
+    // A/B 对照模式：比对 FFmpeg 输出与手写基准，超差时采用手写输出确保零画面回归
+    if (canUseFfmpegFast && ffCfg.ipuFfmpegAbVerify)
+    {
+        uint8_t fastPixels[1024];
+        if (m_ffmpegAccel.convertMacroblockRgba32(luma, cb, cr, fastPixels) &&
+            m_ffmpegAccel.verifyMacroblockAb(pixels, fastPixels, 3))
+        {
+            m_output.insert(m_output.end(), fastPixels, fastPixels + sizeof(fastPixels));
+            return;
+        }
+    }
+
     m_output.insert(m_output.end(), pixels, out);
 }

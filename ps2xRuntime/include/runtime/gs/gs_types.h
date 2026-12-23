@@ -251,7 +251,8 @@ struct GSDrawState
 
 struct GSPrimitiveBatch
 {
-    std::array<GSVertex, 3> vertices{};
+    // 容量 8：生产前端 buildDrawBatch 仍 clamp 到 3；容量放宽仅用于自检构造 strip/fan 4 顶点图元。
+    std::array<GSVertex, 8> vertices{};
     uint8_t vertexCount = 0;
     GSDrawState state{};
 };

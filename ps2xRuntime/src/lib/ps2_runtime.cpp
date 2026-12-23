@@ -7,6 +7,11 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/ee_scheduler.h"
+#include "runtime/recomp_feedback.h"
+#include "runtime/recomp_feedback_config.h"
+#include "runtime/recomp_runtime_gate.h"
+#include "runtime/ee_recomp_config.h"
+#include "runtime/gs/dx11/gs_dx11_config.h"
 #include "ThreadNaming.h"
 #include "Kernel/Stubs/Audio.h"
 #include "Kernel/Stubs/GS.h"
@@ -153,6 +158,16 @@ namespace
         }
         crcOut = ~crc;
         return true;
+    }
+
+    // 基于 ELF 镜像哈希与目标 PC 生成确定性 64 位块标识（纯 ALU 混合，零内存扫描、零特化地址）
+    inline uint64_t makeEeBlockHash64(uint64_t imageHash64, uint32_t pc) noexcept
+    {
+        uint64_t h = imageHash64 ^ (static_cast<uint64_t>(pc) * 0x9E3779B97F4A7C15ull);
+        h ^= (h >> 33u);
+        h *= 0xFF51AFD7ED558CCDull;
+        h ^= (h >> 33u);
+        return h;
     }
 
     void pushDispatchPc(uint32_t pc)
@@ -529,28 +544,61 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     s_lastWidth = width;
     s_lastHeight = height;
 
-    std::fill(s_uploadBuffer.begin(), s_uploadBuffer.end(), 0u);
-    if (!s_scratch.empty() && width != 0u && height != 0u)
+    // P1 上传优化（digest R2-21..R2-27）：默认开；PS2X_UPLOAD_OPTIMIZE=0 回退旧的整帧清零+逐行拷。
+    // 热路径不读 env（静态一次性解析）。
+    static const bool s_uploadOptimize = [] {
+        const char *e = std::getenv("PS2X_UPLOAD_OPTIMIZE");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    static bool s_uploadBufferZeroed = true;
+
+    const bool directUpload = s_uploadOptimize && !s_scratch.empty() &&
+                              width == FB_WIDTH && height == FB_HEIGHT &&
+                              s_scratch.size() >= static_cast<size_t>(FB_WIDTH) * FB_HEIGHT * 4u;
+
+    if (directUpload)
+    {
+        // 行连续且满宽高：scratch 已是可直接上传的 RGBA，省一次全帧拷贝与清零。
+        UpdateTexture(tex, s_scratch.data());
+    }
+    else
     {
         const uint32_t copyWidth = std::min<uint32_t>(width, FB_WIDTH);
         const uint32_t copyHeight = std::min<uint32_t>(height, FB_HEIGHT);
         const size_t srcRowBytes = static_cast<size_t>(width) * 4u;
         const size_t dstRowBytes = static_cast<size_t>(FB_WIDTH) * 4u;
         const size_t copyRowBytes = static_cast<size_t>(copyWidth) * 4u;
-        for (uint32_t y = 0; y < copyHeight; ++y)
-        {
-            const size_t srcOffset = static_cast<size_t>(y) * srcRowBytes;
-            const size_t dstOffset = static_cast<size_t>(y) * dstRowBytes;
-            if (srcOffset + copyRowBytes > s_scratch.size() ||
-                dstOffset + copyRowBytes > s_uploadBuffer.size())
-            {
-                break;
-            }
-            std::memcpy(s_uploadBuffer.data() + dstOffset, s_scratch.data() + srcOffset, copyRowBytes);
-        }
-    }
 
-    UpdateTexture(tex, s_uploadBuffer.data());
+        if (!s_uploadOptimize || width != FB_WIDTH || !s_uploadBufferZeroed)
+        {
+            // 旧路径 / 非满宽 / 缓冲尚未清零：整帧清零（保守，避免右侧列残留旧帧）。
+            std::fill(s_uploadBuffer.begin(), s_uploadBuffer.end(), 0u);
+            s_uploadBufferZeroed = true;
+        }
+        if (!s_scratch.empty() && width != 0u && height != 0u)
+        {
+            for (uint32_t y = 0; y < copyHeight; ++y)
+            {
+                const size_t srcOffset = static_cast<size_t>(y) * srcRowBytes;
+                const size_t dstOffset = static_cast<size_t>(y) * dstRowBytes;
+                if (srcOffset + copyRowBytes > s_scratch.size() ||
+                    dstOffset + copyRowBytes > s_uploadBuffer.size())
+                {
+                    break;
+                }
+                std::memcpy(s_uploadBuffer.data() + dstOffset, s_scratch.data() + srcOffset, copyRowBytes);
+            }
+            // 满宽但高度不足时，仅清零尾部行（不再整帧清零）。
+            if (s_uploadOptimize && width == FB_WIDTH && copyHeight < FB_HEIGHT)
+            {
+                const size_t tailBegin = static_cast<size_t>(copyHeight) * dstRowBytes;
+                if (tailBegin < s_uploadBuffer.size())
+                    std::fill(s_uploadBuffer.begin() + tailBegin, s_uploadBuffer.end(), 0u);
+            }
+        }
+
+        UpdateTexture(tex, s_uploadBuffer.data());
+    }
     outWidth = width;
     outHeight = height;
     s_hasUploadedFrame = true;
@@ -608,6 +656,7 @@ PS2Runtime::~PS2Runtime()
     try
     {
         requestStop();
+        shutdownFeedbackEngine();
         m_iopSubsystem.reset();
         m_iopHost.reset();
 #if defined(PLATFORM_VITA)
@@ -826,6 +875,29 @@ bool PS2Runtime::initialize(const char *title)
             m_debugUiInitCallback(*this, m_debugUiUserData);
             m_debugUiInitialized = true;
         }
+
+        // S1 自检/熔断地基：默认 PS2X_RECOMP_SELFCHECK=0，不触碰任何 EE/VU1 执行路径。
+        {
+            auto &recompGate = ps2x::runtime::GetGlobalRecompGate();
+            recompGate.initializeOnce();
+            if (recompGate.selfCheckCfg.enabled)
+            {
+                ps2x::selfcheck::EeStateSnapshot zeroEe{};
+                const auto eeRep = ps2x::selfcheck::CompareEeSnapshots(zeroEe, zeroEe, 0u);
+                ps2x::selfcheck::Vu1StateSnapshot zeroVu{};
+                zeroVu.hasVuData = true;
+                const auto vuRep = ps2x::selfcheck::CompareVu1Snapshots(zeroVu, zeroVu, 0u);
+                if (eeRep.severity != ps2x::selfcheck::DiffSeverity::ExactMatch ||
+                    vuRep.severity != ps2x::selfcheck::DiffSeverity::ExactMatch)
+                {
+                    recompGate.tripEeFastPath();
+                    recompGate.tripVu1FastPath();
+                }
+            }
+        }
+
+        // 将 S2 表开关与 S1 熔断器同步：默认 PS2X_RECOMP_FAST_DISPATCH=0 时为 false
+        m_fastDispatchTable.setEnabled(isEeFastDispatchActive());
 
         return true;
     }
@@ -1185,6 +1257,8 @@ bool PS2Runtime::replaceFunction(uint32_t address, RecompiledFunction func)
     }
 
     g_ps2RecompiledFunctionTable[slot] = func;
+    // 改写基线稠密表时同步失效 S2 对应槽，防止旧指针残留
+    m_fastDispatchTable.invalidate(address);
     return true;
 }
 
@@ -1195,8 +1269,24 @@ bool PS2Runtime::registerFunction(uint32_t address, RecompiledFunction func)
 
 bool PS2Runtime::hasFunction(uint32_t address) const
 {
+    // fastDispatch=0 时完全不查 S2 表，与 HEAD 逐项等价
+    if (isEeFastDispatchActive() && m_fastDispatchTable.contains(address))
+    {
+        return true;
+    }
     uint32_t slot = 0u;
     return generatedFunctionTableSlot(address, slot) && g_ps2RecompiledFunctionTable[slot] != nullptr;
+}
+
+bool PS2Runtime::isEeFastDispatchActive() const noexcept
+{
+    // 严格复用 ee_recomp_config.h 的 fastDispatch (PS2X_RECOMP_FAST_DISPATCH)，不得新造并存开关
+    const auto &eeCfg = ps2x::ee::GetEeRecompConfigOnce();
+    if (!eeCfg.fastDispatch)
+    {
+        return false;
+    }
+    return !ps2x::runtime::GetGlobalRecompGate().eeKillSwitch.isTripped();
 }
 
 const char *describeGuestBranchKind(PS2Runtime::GuestBranchKind kind)
@@ -1222,12 +1312,28 @@ PS2Runtime::RecompiledFunction PS2Runtime::lookupFunction(uint32_t address)
 {
     pushDispatchPc(address);
 
+    const bool fastActive = isEeFastDispatchActive();
+    if (fastActive)
+    {
+        m_fastDispatchTable.setEnabled(true);
+        if (RecompiledFunction cached = m_fastDispatchTable.lookup<RecompiledFunction>(address);
+            cached != nullptr)
+        {
+            return cached;
+        }
+    }
+
     uint32_t slot = 0u;
     if (generatedFunctionTableSlot(address, slot))
     {
         RecompiledFunction fn = g_ps2RecompiledFunctionTable[slot];
         if (fn != nullptr)
         {
+            if (fastActive)
+            {
+                // S2 未命中时回填基线稠密表函数指针
+                m_fastDispatchTable.insert(address, fn, false);
+            }
             return fn;
         }
     }
@@ -1450,11 +1556,34 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return false;
     }
 
+    // 单次非原子指针判空：总闸关闭时 m_feedbackEngine 为空，零额外开销
+    ps2x::feedback::RecompFeedbackEngine *const fb = m_feedbackEngine.get();
+    if (fb != nullptr)
+    {
+        m_eeDispatchCounter.fetch_add(1u, std::memory_order_relaxed);
+    }
+
     if (!isCall)
     {
         if (!hasFunction(targetPc))
         {
+            if (fb != nullptr)
+            {
+                fb->RecordBlockFallback(ps2x::feedback::BlockDomain::EeFunction,
+                                        targetPc,
+                                        ps2x::feedback::FallbackReason::ReservedOp);
+            }
             reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
+        }
+        else if (fb != nullptr)
+        {
+            // 非调用跳转仅记录热点采样，由 EeScheduler 主循环负责实际分派
+            fb->RecordBlockHit(ps2x::feedback::BlockDomain::EeFunction,
+                               targetPc,
+                               makeEeBlockHash64(m_codeImageHash64, targetPc),
+                               EeScheduler::kGuestDispatchCycles,
+                               true,
+                               true);
         }
 
         ctx->pc = targetPc;
@@ -1463,6 +1592,12 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
 
     if (!hasFunction(targetPc))
     {
+        if (fb != nullptr)
+        {
+            fb->RecordBlockFallback(ps2x::feedback::BlockDomain::EeFunction,
+                                    targetPc,
+                                    ps2x::feedback::FallbackReason::ReservedOp);
+        }
         reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
 
         const MissingFunctionPolicy policy = missingFunctionPolicy();
@@ -1483,9 +1618,74 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return false;
     }
 
-    RecompiledFunction targetFn = lookupFunction(targetPc);
+    RecompiledFunction targetFn = nullptr;
+    bool usedPromotedFastPath = false;
+    const uint64_t blockHash = (fb != nullptr) ? makeEeBlockHash64(m_codeImageHash64, targetPc) : 0ull;
+    const bool exlBefore = (ctx->cop0_status & COP0_STATUS_EXL) != 0u;
+
+    if (fb != nullptr)
+    {
+        const ps2x::feedback::PromotedArtifact *const artifact =
+            fb->LookupPromoted(ps2x::feedback::BlockDomain::EeFunction, targetPc, blockHash);
+        if (artifact != nullptr)
+        {
+            // 入口守卫：禁止在延迟槽、异常态(EXL)或空入口指针下进入特化快路径
+            const bool guardOk = !ctx->in_delay_slot &&
+                                 !exlBefore &&
+                                 artifact->fastEntryPtr != nullptr;
+            if (guardOk)
+            {
+                pushDispatchPc(targetPc);
+                targetFn = reinterpret_cast<RecompiledFunction>(artifact->fastEntryPtr);
+                usedPromotedFastPath = true;
+            }
+            else
+            {
+                fb->RecordBlockFallback(ps2x::feedback::BlockDomain::EeFunction,
+                                        targetPc,
+                                        ps2x::feedback::FallbackReason::GuardReject);
+            }
+        }
+        else
+        {
+            // 未提升冷/候选块：记录命中与周期，喂给热点表（不计为 fallback）
+            fb->RecordBlockHit(ps2x::feedback::BlockDomain::EeFunction,
+                               targetPc,
+                               blockHash,
+                               EeScheduler::kGuestDispatchCycles,
+                               true,
+                               true);
+        }
+    }
+
+    if (targetFn == nullptr)
+    {
+        targetFn = lookupFunction(targetPc);
+    }
+
     const uint32_t entryPc = ctx->pc;
     targetFn(rdram, ctx, this);
+
+    // 快路径执行后若新进入异常态，记录 GuestException 回退以便后续降级保护
+    if (fb != nullptr && usedPromotedFastPath)
+    {
+        const bool exlAfter = (ctx->cop0_status & COP0_STATUS_EXL) != 0u;
+        if (!exlBefore && exlAfter)
+        {
+            fb->RecordBlockFallback(ps2x::feedback::BlockDomain::EeFunction,
+                                    targetPc,
+                                    ps2x::feedback::FallbackReason::GuestException);
+        }
+        else
+        {
+            fb->RecordBlockHit(ps2x::feedback::BlockDomain::EeFunction,
+                               targetPc,
+                               blockHash,
+                               EeScheduler::kGuestDispatchCycles,
+                               true,
+                               true);
+        }
+    }
 
     if (isStopRequested() || ctx->pc == 0u)
     {
@@ -1498,6 +1698,81 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
     }
 
     return ctx->pc == fallthroughPc;
+}
+
+void PS2Runtime::initializeFeedbackEngineIfEnabled(const GSDx11Config &gsStaticCfg)
+{
+    // 总闸关闭即严格 no-op：不分配引擎对象、不启线程、子系统指针恒 nullptr
+    const RecompFeedbackConfig &fbCfg = LoadRecompFeedbackConfigFromEnv();
+    if (!fbCfg.enable)
+    {
+        if (m_eeScheduler) m_eeScheduler->setFeedbackEngine(nullptr);
+        m_vu1.setFeedbackEngine(nullptr);
+        return;
+    }
+
+    if (!m_feedbackEngine)
+    {
+        m_feedbackEngine = std::make_unique<ps2x::feedback::RecompFeedbackEngine>();
+    }
+
+    // 绑定静态配置与镜像哈希；默认 builder 为空（零 JIT，待 L3 显式开启时注入）
+    m_feedbackEngine->Initialize(fbCfg, gsStaticCfg, m_codeImageHash64, nullptr);
+    if (fbCfg.pgoLoadOnStart && !fbCfg.pgoProfilePath.empty())
+    {
+        // 损坏或镜像哈希不符时 LoadPgoProfileAndSeed 内部自动丢弃并回退基线
+        (void)m_feedbackEngine->LoadPgoProfileAndSeed(fbCfg.pgoProfilePath);
+    }
+
+    if (m_eeScheduler)
+    {
+        m_eeScheduler->setFeedbackEngine(m_feedbackEngine.get());
+    }
+    m_vu1.setFeedbackEngine(m_feedbackEngine.get());
+}
+
+void PS2Runtime::shutdownFeedbackEngine() noexcept
+{
+    // 1. 先断开各子系统的非拥有指针，防止残余调用访问已停机引擎
+    if (m_eeScheduler)
+    {
+        m_eeScheduler->setFeedbackEngine(nullptr);
+    }
+    m_vu1.setFeedbackEngine(nullptr);
+
+    if (!m_feedbackEngine)
+    {
+        return;
+    }
+
+    // 2. 可选 PGO 落盘与符号排序导出（此时 gameThread 已 join，无写者竞争）
+    const RecompFeedbackConfig &fbCfg = LoadRecompFeedbackConfigFromEnv();
+    if (fbCfg.pgoSaveOnShutdown && !fbCfg.pgoProfilePath.empty())
+    {
+        (void)m_feedbackEngine->SavePgoProfile(fbCfg.pgoProfilePath);
+    }
+    if (fbCfg.pgoSaveOnShutdown && !fbCfg.pgoOrderOutputPath.empty())
+    {
+        (void)m_feedbackEngine->ExportSymbolOrderFile(fbCfg.pgoOrderOutputPath);
+    }
+
+    // 3. 先停后台提升线程，再释放缓存与引擎本体
+    m_feedbackEngine->Shutdown();
+    m_feedbackEngine.reset();
+}
+
+void PS2Runtime::notifyEeCodeModified() noexcept
+{
+    // SMC 代码页写/SYNCI 失效入口：O(1) 全表失效 S2 分派表，再沿 HEAD 原链路通知调度器与反馈引擎
+    m_fastDispatchTable.invalidateAll();
+    if (m_eeScheduler)
+    {
+        m_eeScheduler->markSmcDirty();
+    }
+    if (m_feedbackEngine)
+    {
+        m_feedbackEngine->NotifyCodeInvalidated();
+    }
 }
 
 void PS2Runtime::SignalException(R5900Context *ctx, PS2Exception exception)
@@ -2483,6 +2758,9 @@ void PS2Runtime::run()
         }
     }
 
+    // 反馈引擎在 gameThread 启动前初始化（总闸关闭时内部 no-op），线程结束后在 join 后销毁
+    initializeFeedbackEngineIfEnabled(LoadGSDx11ConfigFromEnv());
+
     std::thread gameThread([&]()
                            {
         ThreadNaming::SetCurrentThreadName("GameThread");
@@ -2578,6 +2856,7 @@ void PS2Runtime::run()
     {
         gameThread.join();
     }
+    shutdownFeedbackEngine();
 
     if (m_debugUiInitialized && m_debugUiShutdownCallback)
     {

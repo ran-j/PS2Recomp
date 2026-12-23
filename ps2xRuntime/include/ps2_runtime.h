@@ -27,6 +27,7 @@
 #include "runtime/ps2_address.h"
 #include "runtime/gs/ps2_gif_arbiter.h"
 #include "runtime/ps2_memory.h"
+#include "runtime/ee_fast_dispatch_table.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ps2_vu1.h"
 #include "runtime/ps2_audio.h"
@@ -38,6 +39,11 @@
 namespace ps2x::iop
 {
     class IopSubsystem;
+}
+
+namespace ps2x::feedback
+{
+    class RecompFeedbackEngine;
 }
 
 class PS2IopHostAdapter;
@@ -339,6 +345,9 @@ public:
     bool registerFunction(uint32_t address, RecompiledFunction func);
     RecompiledFunction lookupFunction(uint32_t address);
     bool hasFunction(uint32_t address) const;
+    bool isEeFastDispatchActive() const noexcept;
+    ps2x::ee::EeFastDispatchTable &fastDispatchTable() noexcept { return m_fastDispatchTable; }
+    const ps2x::ee::EeFastDispatchTable &fastDispatchTable() const noexcept { return m_fastDispatchTable; }
     bool dispatchGuestBranch(uint8_t *rdram,
                              R5900Context *ctx,
                              uint32_t targetPc,
@@ -410,6 +419,14 @@ public:
     bool findEeSyscallOverride(uint32_t syscallNumber, uint32_t &handler) const;
     void setEeSyscallOverride(uint8_t *rdram, uint32_t syscallNumber, uint32_t handler);
     void initializeEeKernelState(uint8_t *rdram);
+
+    // 运行期反馈引擎（总闸 PS2X_FEEDBACK_ENABLE=0 时恒为 nullptr，热路径仅单次判空）
+    ps2x::feedback::RecompFeedbackEngine *feedbackEngine() noexcept { return m_feedbackEngine.get(); }
+    const ps2x::feedback::RecompFeedbackEngine *feedbackEngine() const noexcept { return m_feedbackEngine.get(); }
+    uint64_t codeImageHash64() const noexcept { return m_codeImageHash64; }
+    void initializeFeedbackEngineIfEnabled(const struct GSDx11Config &gsStaticCfg);
+    void shutdownFeedbackEngine() noexcept;
+    void notifyEeCodeModified() noexcept;
 
     uint8_t Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr);
     uint16_t Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr);
@@ -502,6 +519,10 @@ private:
     PS2Vfs m_vfs;
     VU1Interpreter m_vu0{VU1Interpreter::Unit::VU0};
     VU1Interpreter m_vu1{VU1Interpreter::Unit::VU1};
+    std::unique_ptr<ps2x::feedback::RecompFeedbackEngine> m_feedbackEngine;
+    uint64_t m_codeImageHash64 = 0ull;
+    std::atomic<uint64_t> m_eeDispatchCounter{0ull};
+    ps2x::ee::EeFastDispatchTable m_fastDispatchTable{};
     R5900Context m_cpuContext;
     std::unique_ptr<EeScheduler> m_eeScheduler;
     mutable std::mutex m_eeKernelStateMutex;
