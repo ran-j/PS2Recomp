@@ -4,6 +4,7 @@
 #include "runtime/gs/gs_texture_page_cache.h"
 
 #include <array>
+#include <memory>
 #include <atomic>
 #include <bitset>
 #include <condition_variable>
@@ -16,6 +17,8 @@
 #include <vector>
 
 struct GSRegisters;
+
+namespace ps2x { namespace gs { namespace cpu { class GSCpuDirtyPresentCache; struct GSDirtyDelta; struct GSDirtyScanlineMask; } } }
 
 class GSCpuBackend final : public GSRasterBackend
 {
@@ -109,7 +112,8 @@ private:
     void LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut);
     uint32_t ReadVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const;
     uint32_t ReadTextureVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y);
-    void WriteVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value);
+    void WriteVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value,
+                           bool recordDirty = true);
 
     // Where a rasterizer pass writes and samples: all rows, or one band (a contiguous range of rows).
     struct RasterTrace
@@ -305,7 +309,10 @@ private:
 
     void PerformLocalToLocalTransfer();
     void PerformLocalToHostTransfer();
-    PresentationFrame PresentFromLocalMemory(const GSPresentationRequest &request);
+    PresentationFrame PresentFromLocalMemory(const GSPresentationRequest &request,
+                                             ps2x::gs::cpu::GSCpuDirtyPresentCache *dirtyCache,
+                                             const ps2x::gs::cpu::GSDirtyDelta *dirtyDelta,
+                                             bool enableDirtyRead);
     bool CopyFrameToHostRgba(const GSFrameReg &frame,
                              uint32_t width,
                              uint32_t height,
@@ -314,7 +321,13 @@ private:
                              bool useLocalMemoryLayout,
                              bool frameBaseIsPages,
                              uint32_t sourceOriginX,
-                             uint32_t sourceOriginY) const;
+                             uint32_t sourceOriginY,
+                             const ps2x::gs::cpu::GSDirtyScanlineMask *rowsToDecode,
+                             uint32_t *outDecodedRows) const;
+    // R6-6：快照后端只绑定只读内存视图（不触发 ResetNow/记账），供 Present 解码复用。
+    void BindSnapshotMemoryView(uint8_t *vram, uint32_t vramSize) noexcept;
+    // R6-6：快照 VRAM 并在持锁期间取出当前脏行增量（供 Present 非捕获路径合并）。
+    void SnapshotVramAndTakeDirtyNow(std::vector<uint8_t> &out, ps2x::gs::cpu::GSDirtyDelta &outDelta);
 
     using WriteVramFunc = void (*)(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
     using ReadVramFunc = uint32_t (*)(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t);
@@ -415,4 +428,23 @@ private:
         std::function<void(uint32_t)> job;
     };
     InFlight m_inflight;
+
+    // round3 C1：脏行簿记缓存（行级复用尚未在 Present 解码路径切换，当前仅记录脏行）。
+    std::unique_ptr<ps2x::gs::cpu::GSCpuDirtyPresentCache> m_dirtyPresent;
+    // R6-6：活后端累积的脏行增量（写侧记账）；捕获帧携带的增量（Present 读侧消费）。
+    std::unique_ptr<ps2x::gs::cpu::GSDirtyDelta> m_liveDirtyDelta;
+    std::unique_ptr<ps2x::gs::cpu::GSDirtyDelta> m_capturedDirtyDelta;
+    // R6-6：脏行簿记总闸（PS2X_CPU_DIRTY_PRESENT）与读侧行级解码闸（PS2X_CPU_DIRTY_PRESENT_READ）。
+    bool m_dirtyPresentEnabled = false;
+    bool m_dirtyPresentReadEnabled = false;
+    // R6-6：读侧缓存槽保护锁（BeginPresentSlot/Commit/Abort 与 Present 合成路径互斥）。
+    mutable std::mutex m_presentCacheMutex;
+    // round3 C2：CPUID 探测到 AVX2（PS2X_CPU_AVX2=0 可强制关；不使用 -march=native）。
+    bool m_cpuAvx2 = false;
+    // R6-D8：经函数指针分派的 AVX2/标量填充与混合内核（默认绑定标量回退）。
+    using FillCt32Fn = void (*)(uint32_t *dst, uint32_t count, uint32_t rgba) noexcept;
+    using BlendSpanFn = void (*)(uint8_t *dstRgba, const uint8_t *srcRgba,
+                                 uint32_t pixelCount, uint8_t factor, bool preserveDstAlpha) noexcept;
+    FillCt32Fn m_fillCt32Span32 = nullptr;
+    BlendSpanFn m_blendLinearRgba8Span32 = nullptr;
 };

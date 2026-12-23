@@ -1,7 +1,23 @@
 // Based on Blackline Interactive implementation
 #include "runtime/ps2_memory.h"
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+
+namespace
+{
+    // R2-36..R2-40 / R15 语义：GIF IMAGE 欠账只在 DIRECT/DIRECTHL 分支记账与兑现，
+    // 两次 DIRECT 之间的 UNPACK/MSCAL/FLUSH/NOP 照常执行，旧的“顶块吞后续 qword”
+    // 行为只在显式设置 PS2X_VIF1_LEGACY_PENDING_IMAGE=1 时保留（诊断/对照用，默认关）。
+    bool LegacyPendingImageEnabled() noexcept
+    {
+        static const bool enabled = [] {
+            const char *env = std::getenv("PS2X_VIF1_LEGACY_PENDING_IMAGE");
+            return env != nullptr && env[0] == '1';
+        }();
+        return enabled;
+    }
+} // namespace
 
 enum VIFCmd : uint8_t
 {
@@ -308,7 +324,10 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
     while (pos + 4 <= sizeBytes)
     {
-        if (m_vif1PendingPath2ImageQwc != 0u)
+        // R15 语义（默认）：pending IMAGE 欠账仅在下一条 DIRECT/DIRECTHL 载荷中兑现，
+        // 不在指令流顶部把后续 qword 当像素吞掉。旧的顶部吞块仅由
+        // PS2X_VIF1_LEGACY_PENDING_IMAGE=1 显式恢复（digest R2-36..R2-40）。
+        if (LegacyPendingImageEnabled() && m_vif1PendingPath2ImageQwc != 0u)
         {
             const uint32_t availableQw = (sizeBytes - pos) / 16u;
             if (availableQw == 0u)
@@ -402,6 +421,9 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         }
         else if (opcode == VIF_FLUSHE || opcode == VIF_FLUSH || opcode == VIF_FLUSHA)
         {
+            // 本仓库无异步 VIF1 worker/信号量队列（digest R2-44/47：PS2X_VIF1_ASYNC、
+            // g_waitTicks 在本源码中不存在），指令即收即提交，故 FLUSHE/FLUSH/FLUSHA
+            // 保持 no-op，不引入等待或自旋。语义结论：无需在此阻塞。
             continue;
         }
         else if (opcode == VIF_MSCAL || opcode == VIF_MSCALF)
@@ -498,13 +520,45 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             if (qwCount > 0)
             {
                 const bool directHl = (opcode == VIF_DIRECTHL);
-                submitGifPacket(GifPathId::Path2, data + pos, qwCount * 16, true, directHl);
 
-                const uint32_t pendingImageQw = pendingGifImageQwc(data + pos, qwCount * 16u);
-                if (pendingImageQw != 0u)
+                // R15 语义（digest R2-36..R2-40）：上一包 IMAGE 欠账只在下一条
+                // DIRECT/DIRECTHL 载荷里兑现。先从本包载荷开头切出 settleQw 作为
+                // 补包 IMAGE 提交，剩余 qw 才作为本包 DIRECT 数据解析。
+                uint32_t settleQw = 0u;
+                if (m_vif1PendingPath2ImageQwc != 0u)
                 {
-                    m_vif1PendingPath2ImageQwc = pendingImageQw;
-                    m_vif1PendingPath2DirectHl = directHl;
+                    settleQw = std::min<uint32_t>(m_vif1PendingPath2ImageQwc, qwCount);
+                    if (settleQw > 0u)
+                    {
+                        std::vector<uint8_t> imagePacket(16u + static_cast<size_t>(settleQw) * 16u, 0u);
+                        const uint64_t imageTag =
+                            static_cast<uint64_t>(settleQw & 0x7FFFu) |
+                            ((m_vif1PendingPath2ImageQwc == settleQw) ? (1ull << 15) : 0ull) |
+                            (static_cast<uint64_t>(kGifFmtImage) << 58);
+                        std::memcpy(imagePacket.data(), &imageTag, sizeof(imageTag));
+                        std::memcpy(imagePacket.data() + 16u, data + pos, static_cast<size_t>(settleQw) * 16u);
+                        submitGifPacket(GifPathId::Path2, imagePacket.data(),
+                                        static_cast<uint32_t>(imagePacket.size()), true,
+                                        m_vif1PendingPath2DirectHl);
+                        m_vif1PendingPath2ImageQwc -= settleQw;
+                        if (m_vif1PendingPath2ImageQwc == 0u)
+                            m_vif1PendingPath2DirectHl = false;
+                    }
+                }
+
+                const uint32_t remainQw = qwCount - settleQw;
+                if (remainQw > 0u)
+                {
+                    submitGifPacket(GifPathId::Path2, data + pos + settleQw * 16u,
+                                    remainQw * 16u, true, directHl);
+
+                    const uint32_t pendingImageQw = pendingGifImageQwc(
+                        data + pos + settleQw * 16u, remainQw * 16u);
+                    if (pendingImageQw != 0u)
+                    {
+                        m_vif1PendingPath2ImageQwc = pendingImageQw;
+                        m_vif1PendingPath2DirectHl = directHl;
+                    }
                 }
             }
 

@@ -1,5 +1,6 @@
 #include "runtime/ee_scheduler.h"
 
+#include "runtime/recomp_feedback.h"
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
 
@@ -161,6 +162,17 @@ void EeScheduler::run()
 
     while (!m_stopRequested.load(std::memory_order_acquire))
     {
+        // 主线程安全点：排空后台提升队列并原子发布已校验 epoch 的快路径产物
+        if (m_feedback != nullptr)
+        {
+            (void)m_feedback->CommitReadyPromotionsOnMainThread();
+            if (m_sliceBudgetRemaining == 0u)
+            {
+                m_activeSliceBudget = std::clamp(m_pendingSliceBudget.load(std::memory_order_relaxed), 256u, 4096u);
+                m_sliceBudgetRemaining = m_activeSliceBudget;
+            }
+        }
+
         processPendingEvents();
         if (m_stopRequested.load(std::memory_order_acquire))
         {
@@ -294,6 +306,9 @@ void EeScheduler::run()
         }
         PS2Runtime::RecompiledFunction function = m_runtime.lookupFunction(context.pc);
 
+        // 记录进入客机函数前的 COP0 Status，供 checkpointDue 检测异常/状态变更
+        m_sliceEntryCop0Status = context.cop0_status;
+
         if (checkpointDue(kGuestDispatchCycles))
         {
             continue;
@@ -380,6 +395,51 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     {
         m_checkpointPending.store(true, std::memory_order_release);
         return true;
+    }
+
+    // 反馈总闸关闭时（m_feedback == nullptr），单次分支直接跳过以下全部检查，与 HEAD 行为零差异
+    if (m_feedback != nullptr)
+    {
+        // 1. SMC 脏标记：代码区被改写，立即通知失效并交还调度器，防止停留在旧快路径闭合循环
+        if (m_smcDirty.load(std::memory_order_acquire))
+        {
+            m_smcDirty.store(false, std::memory_order_release);
+            m_feedback->NotifyCodeInvalidated();
+            m_checkpointPending.store(true, std::memory_order_release);
+            return true;
+        }
+
+        // 2. 挂起中断/回调或客机异常/COP0 Status 变更（EXL/EI/DI/BEV）：立即退出交还调度器
+        if (!m_pendingInvocations.empty() || m_pendingEeTimerInterrupts != 0u)
+        {
+            m_checkpointPending.store(true, std::memory_order_release);
+            return true;
+        }
+        if (const GuestThread *running = currentThread())
+        {
+            const R5900Context &ctx = running->activeContext();
+            constexpr uint32_t kCop0StatusExl = 0x00000002u;
+            if ((ctx.cop0_status & kCop0StatusExl) != 0u ||
+                ctx.cop0_status != m_sliceEntryCop0Status)
+            {
+                m_checkpointPending.store(true, std::memory_order_release);
+                return true;
+            }
+        }
+
+        // 3. eeSliceBudget 预算耗尽：立即退出当前闭合循环交还调度器，保证安全点及时提交与切换
+        if (m_sliceBudgetRemaining <= 1u)
+        {
+            m_sliceBudgetRemaining = 0u;
+            const GuestThread *running = currentThread();
+            if (running != nullptr && hasReadyAtOrAbovePriority(running->currentPriority))
+            {
+                m_rescheduleRequested = true;
+                m_timeSliceExpired = true;
+            }
+            return true;
+        }
+        --m_sliceBudgetRemaining;
     }
 
     if (m_eeCycle < m_sliceEndCycle)
@@ -2135,10 +2195,41 @@ bool EeScheduler::hasReadyAtOrAbovePriority(int priority) const
     return false;
 }
 
+void EeScheduler::setFeedbackEngine(ps2x::feedback::RecompFeedbackEngine *engine) noexcept
+{
+    m_feedback = engine;
+    if (engine != nullptr)
+    {
+        const uint32_t initBudget = std::clamp(engine->CurrentHotState().eeSliceBudget, 256u, 4096u);
+        m_pendingSliceBudget.store(initBudget, std::memory_order_relaxed);
+        m_activeSliceBudget = initBudget;
+        m_sliceBudgetRemaining = initBudget;
+    }
+}
+
+void EeScheduler::setPendingFeedbackSliceBudget(uint32_t budget) noexcept
+{
+    // 严格夹紧到合法像素不变区间 [256, 4096]，避免外部异常值导致饥饿或卡顿
+    const uint32_t clamped = std::clamp(budget, 256u, 4096u);
+    m_pendingSliceBudget.store(clamped, std::memory_order_relaxed);
+}
+
+void EeScheduler::markSmcDirty() noexcept
+{
+    m_smcDirty.store(true, std::memory_order_release);
+    m_checkpointPending.store(true, std::memory_order_release);
+}
+
 void EeScheduler::renewTimeSlice()
 {
     m_sliceEndCycle = m_eeCycle + kDefaultTimeSliceCycles;
     m_timeSliceExpired = false;
+    if (m_feedback != nullptr)
+    {
+        // 在时间片续期边界锁存最新热切 eeSliceBudget，热路径不读原子
+        m_activeSliceBudget = std::clamp(m_pendingSliceBudget.load(std::memory_order_relaxed), 256u, 4096u);
+        m_sliceBudgetRemaining = m_activeSliceBudget;
+    }
 }
 
 void EeScheduler::copyMainContextToRuntime()

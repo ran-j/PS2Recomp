@@ -1,6 +1,8 @@
 #include "Common.h"
 #include "MPEG.h"
 #include "runtime/ee_scheduler.h"
+#include "runtime/ps2_ffmpeg_config.h"
+#include "runtime/ps2_mpeg_frame_pool.h"
 
 #if !defined(PS2X_HAS_FFMPEG)
 #define PS2X_HAS_FFMPEG 1
@@ -16,6 +18,7 @@ extern "C"
 }
 #endif
 
+#include <algorithm>
 #include <deque>
 #include <memory>
 
@@ -32,6 +35,8 @@ namespace ps2_stubs
             int repeatPict = 0;
             int64_t pts90k = -1;
             std::vector<uint8_t> rgba;
+            // 为 true 时 rgba 在消费点由帧池转换填充；仅 PS2X_MPEG_ZERO_COPY=1 且入池成功时设置。
+            bool fromZeroCopyPool = false;
         };
 
 #if PS2X_HAS_FFMPEG
@@ -199,6 +204,11 @@ namespace ps2_stubs
 
             void reset()
             {
+                // 解码上下文重置时，池内尚未消费的 AVFrame 引用也必须释放，避免跨序列残留。
+                if (m_zeroCopyPool)
+                {
+                    m_zeroCopyPool->resetQueue();
+                }
                 if (m_swsCtx)
                 {
                     sws_freeContext(m_swsCtx);
@@ -227,6 +237,152 @@ namespace ps2_stubs
                 m_swsFormat = AV_PIX_FMT_NONE;
                 m_initialized = false;
                 m_drained = false;
+            }
+
+            ps2x::MpegZeroCopyPipeline *ensureZeroCopyPool()
+            {
+                const auto &cfg = ps2x::getFfmpegRuntimeConfig();
+                if (!cfg.mpegZeroCopy || !cfg.dllProbe.hasCoreVideo())
+                {
+                    return nullptr;
+                }
+                if (!m_zeroCopyPool)
+                {
+                    m_zeroCopyPool = std::make_unique<ps2x::MpegZeroCopyPipeline>(cfg.mpegPoolCapacity);
+                }
+                return m_zeroCopyPool.get();
+            }
+
+            // 消费点转换：仅零拷贝描述符需要。任何异常都回退到本 decoder 的 swscale，
+            // 仍失败时输出固定 Alpha 的黑帧并弹出池槽，保证帧序和槽位不泄漏。
+            bool materializeZeroCopyFrame(MpegDecodedFrame &frame)
+            {
+                if (!frame.fromZeroCopyPool)
+                {
+                    return true;
+                }
+
+                frame.fromZeroCopyPool = false;
+                const int width = frame.width;
+                const int height = frame.height;
+                if (width <= 0 || height <= 0)
+                {
+                    frame.rgba.clear();
+                    if (m_zeroCopyPool)
+                    {
+                        m_zeroCopyPool->popFront();
+                    }
+                    return false;
+                }
+                try
+                {
+                    frame.rgba.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
+                }
+                catch (...)
+                {
+                    frame.rgba.clear();
+                    if (m_zeroCopyPool)
+                    {
+                        m_zeroCopyPool->popFront();
+                    }
+                    return false;
+                }
+
+                bool converted = false;
+                if (m_zeroCopyPool && m_zeroCopyPool->enabled())
+                {
+                    converted = m_zeroCopyPool->convertFrontToRgba32(
+                        frame.rgba.data(), width * 4, width, height, 0x80u);
+                }
+
+                const AVFrame *source = m_zeroCopyPool ? m_zeroCopyPool->peekFront() : nullptr;
+                if (!converted && source != nullptr)
+                {
+                    const AVPixelFormat srcFormat = static_cast<AVPixelFormat>(source->format);
+                    if (srcFormat != AV_PIX_FMT_NONE &&
+                        (!m_swsCtx || m_swsWidth != width || m_swsHeight != height || m_swsFormat != srcFormat))
+                    {
+                        if (m_swsCtx)
+                        {
+                            sws_freeContext(m_swsCtx);
+                            m_swsCtx = nullptr;
+                        }
+                        m_swsCtx = sws_getContext(
+                            width, height, srcFormat,
+                            width, height, AV_PIX_FMT_RGBA,
+                            SWS_BILINEAR, nullptr, nullptr, nullptr);
+                        if (m_swsCtx)
+                        {
+                            m_swsWidth = width;
+                            m_swsHeight = height;
+                            m_swsFormat = srcFormat;
+                        }
+                    }
+
+                    if (m_swsCtx)
+                    {
+                        uint8_t *dstData[4] = {frame.rgba.data(), nullptr, nullptr, nullptr};
+                        int dstLinesize[4] = {width * 4, 0, 0, 0};
+                        const int rows = sws_scale(
+                            m_swsCtx, source->data, source->linesize, 0, height,
+                            dstData, dstLinesize);
+                        converted = rows == height;
+                        if (converted)
+                        {
+                            for (int y = 0; y < height; ++y)
+                            {
+                                uint8_t *row = frame.rgba.data() + static_cast<size_t>(y) * width * 4u;
+                                for (int x = 0; x < width; ++x)
+                                {
+                                    row[x * 4u + 3u] = 0x80u;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (m_zeroCopyPool)
+                {
+                    m_zeroCopyPool->popFront();
+                }
+
+                if (!converted)
+                {
+                    static uint32_t s_consumerConvertFailCount = 0u;
+                    if (s_consumerConvertFailCount < 32u)
+                    {
+                        std::cerr << "[MPEG] zero-copy consumer conversion failed; emitted blank frame."
+                                  << std::endl;
+                        ++s_consumerConvertFailCount;
+                    }
+                    std::fill(frame.rgba.begin(), frame.rgba.end(), 0u);
+                    for (int y = 0; y < height; ++y)
+                    {
+                        uint8_t *row = frame.rgba.data() + static_cast<size_t>(y) * width * 4u;
+                        for (int x = 0; x < width; ++x)
+                        {
+                            row[x * 4u + 3u] = 0x80u;
+                        }
+                    }
+                }
+                return converted;
+            }
+
+            // 解码器重置/feed 失败前，把仍在 decodedFrames 中的零拷贝描述符按 FIFO 物化。
+            void materializeAllZeroCopyFrames(std::deque<MpegDecodedFrame> &frames)
+            {
+                for (MpegDecodedFrame &frame : frames)
+                {
+                    if (frame.fromZeroCopyPool)
+                    {
+                        materializeZeroCopyFrame(frame);
+                    }
+                }
+            }
+
+            bool isZeroCopyPoolFull() const
+            {
+                return m_zeroCopyPool != nullptr && m_zeroCopyPool->isFull();
             }
 
         private:
@@ -353,6 +509,39 @@ namespace ps2_stubs
                         return true;
                     }
 
+                    const int width = m_frame->width;
+                    const int height = m_frame->height;
+                    const AVPixelFormat srcFormat = static_cast<AVPixelFormat>(m_frame->format);
+                    const int64_t pts90k = m_frame->best_effort_timestamp != AV_NOPTS_VALUE
+                                               ? m_frame->best_effort_timestamp
+                                               : -1;
+                    const int64_t dts90k = m_frame->pkt_dts != AV_NOPTS_VALUE
+                                               ? m_frame->pkt_dts
+                                               : -1;
+                    // av_frame_move_ref 会重置 repeat_pict，必须在入池前捕获。
+                    const int repeatPict = std::max(0, m_frame->repeat_pict);
+
+                    ps2x::MpegZeroCopyPipeline *pool = ensureZeroCopyPool();
+                    const bool zeroCopyEligible =
+                        pool != nullptr &&
+                        width > 0 && height > 0 &&
+                        (srcFormat == AV_PIX_FMT_YUV420P || srcFormat == AV_PIX_FMT_YUVJ420P);
+
+                    // 入池成功时 AVBufferRef 已转移，不能再 av_frame_unref(m_frame)；
+                    // 入池失败（满/分配失败/格式不支持）时 m_frame 仍有效，立即走旧 RGBA 转换。
+                    if (zeroCopyEligible && pool->pushDecodedFrame(m_frame, pts90k, dts90k))
+                    {
+                        MpegDecodedFrame meta;
+                        meta.width = width;
+                        meta.height = height;
+                        meta.repeatPict = repeatPict;
+                        meta.pts90k = pts90k;
+                        meta.fromZeroCopyPool = true;
+                        frames.push_back(std::move(meta));
+                        av_frame_unref(m_frame);
+                        continue;
+                    }
+
                     if (!convertFrame(frames))
                     {
                         av_frame_unref(m_frame);
@@ -440,6 +629,7 @@ namespace ps2_stubs
             int m_swsWidth = 0;
             int m_swsHeight = 0;
             AVPixelFormat m_swsFormat = AV_PIX_FMT_NONE;
+            std::unique_ptr<ps2x::MpegZeroCopyPipeline> m_zeroCopyPool;
             bool m_initialized = false;
             bool m_drained = false;
         };
@@ -465,6 +655,10 @@ namespace ps2_stubs
             }
 
             void reset() {}
+
+            void materializeAllZeroCopyFrames(std::deque<MpegDecodedFrame> &) {}
+
+            bool isZeroCopyPoolFull() const { return false; }
         };
 #endif
 
@@ -1099,6 +1293,9 @@ namespace ps2_stubs
 
             if (!playback.decoder->feed(data, size, playback.decodedFrames, pts90k, dts90k))
             {
+                // reset 会释放池内 AVFrame；先按 FIFO 物化仍标记为零拷贝的队列帧，
+                // 避免消费点把已释放引用的帧渲染成统一灰/黑帧。
+                playback.decoder->materializeAllZeroCopyFrames(playback.decodedFrames);
                 playback.decoder.reset();
                 playback.waitingForVideoSequenceHeader = true;
                 playback.videoSequenceSyncBuffer.clear();
@@ -1409,8 +1606,11 @@ namespace ps2_stubs
             // lets the game's producer loop wake the consumer again. Backpressure
             // still propagates naturally to sceCdStRead because the ring does not
             // advance while this is true.
+            const bool zeroCopyPoolFull =
+                playback.decoder && playback.decoder->isZeroCopyPoolFull();
             return !g_mpeg_stub_state.currentCdStreamEofSeen &&
-                   playback.decodedFrames.size() >= kMaxDecodedPicturesAhead;
+                   (playback.decodedFrames.size() >= kMaxDecodedPicturesAhead ||
+                    zeroCopyPoolFull);
         }
 
         void recordCdStreamBytesDemuxedUnlocked(
@@ -2360,6 +2560,20 @@ namespace ps2_stubs
 
                 frame = std::move(playback.decodedFrames.front());
                 playback.decodedFrames.pop_front();
+                if (frame.fromZeroCopyPool)
+                {
+                    if (playback.decoder)
+                    {
+                        playback.decoder->materializeZeroCopyFrame(frame);
+                    }
+                    else if (frame.width > 0 && frame.height > 0)
+                    {
+                        frame.fromZeroCopyPool = false;
+                        frame.rgba.assign(
+                            static_cast<size_t>(frame.width) * static_cast<size_t>(frame.height) * 4u,
+                            0x80u);
+                    }
+                }
                 playback.width = static_cast<uint32_t>(frame.width);
                 playback.height = static_cast<uint32_t>(frame.height);
                 width = playback.width;
