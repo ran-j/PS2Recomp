@@ -390,6 +390,17 @@ public:
     [[nodiscard]] bool hostPaused() const;
     [[nodiscard]] double hostSpeed() const;
 
+    // The last VBlank on the wall clock: when it was due, however late the
+    // guest got to it, and how long a field lasts there. The field is zero
+    // while the guest is paused or unpaced. Any thread.
+    struct VBlankTime
+    {
+        uint64_t tick = 0;
+        std::chrono::steady_clock::time_point due{};
+        std::chrono::steady_clock::duration field{};
+    };
+    [[nodiscard]] VBlankTime lastVBlank() const;
+
 private:
     friend struct EeSchedulerPacingTestAccess;
     struct ScheduledEvent
@@ -568,6 +579,9 @@ private:
     std::chrono::steady_clock::time_point m_pacingBase{};
     double m_pacingSpeed = 1.0;
     bool m_pacingPaused = false;
+    // The last VBlank, and when it was due in pacing time.
+    uint64_t m_vblankTick = 0;
+    std::chrono::steady_clock::time_point m_vblankDue{};
     // Bumped under m_eventMutex on every change, so a waiting executor wakes
     // and measures its deadline against the new clock.
     std::atomic<uint64_t> m_pacingGeneration{0};

@@ -623,6 +623,18 @@ double EeScheduler::hostSpeed() const
     return m_pacingSpeed;
 }
 
+EeScheduler::VBlankTime EeScheduler::lastVBlank() const
+{
+    std::lock_guard lock(m_pacingMutex);
+    if (m_pacingPaused || m_pacingSpeed <= 0.0)
+    {
+        return {m_vblankTick, m_pacingWallBase, {}};
+    }
+    const double perPacing = 1.0 / m_pacingSpeed;
+    return {m_vblankTick, m_pacingWallBase + scaleDuration(m_vblankDue - m_pacingBase, perPacing),
+            scaleDuration(kVBlankPeriod, perPacing)};
+}
+
 void EeScheduler::postEvent(EeEvent event)
 {
     if (event.type == EeEventType::Stop)
@@ -2432,6 +2444,11 @@ void EeScheduler::processDueDeadlines()
                 const auto now = pacingNow();
                 const auto boundary = ee_host_pacing::vblankBoundary(scheduled.hostDeadline, now, kVBlankPeriod);
                 traceVBlankPacing(m_vsyncTick + 1u, scheduled.deadlineCycle, now, boundary);
+                {
+                    std::lock_guard lock(m_pacingMutex);
+                    m_vblankTick = m_vsyncTick + 1u;
+                    m_vblankDue = boundary.host;
+                }
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                               boundary.host + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});

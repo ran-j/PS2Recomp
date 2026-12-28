@@ -2581,9 +2581,17 @@ void PS2Runtime::run()
         if (m_framePump)
         {
             static uint64_t s_lastNativeTick = std::numeric_limits<uint64_t>::max();
+            bool scheduled = false;
+            if (m_presentScheduler &&
+                !presentHostFrame(*this, [&] { scheduled = m_presentScheduler->present(); }))
+                break;
             const uint64_t currentTick = eeScheduler().currentVSyncTick();
             const bool newFrame = currentTick != s_lastNativeTick;
-            if (newFrame)
+            if (scheduled)
+            {
+                s_lastNativeTick = currentTick;
+            }
+            else if (newFrame)
             {
                 if (!presentHostFrame(*this, [&] { gs().latchHostPresentationFrame(); }))
                     break;
