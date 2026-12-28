@@ -477,17 +477,11 @@ endif()
 
 # Whole VU1 routines, compiled from PS2_VU_PROGRAM_PROFILE recordings.
 set(PS2X_VU_PROGRAM_PROFILES "" CACHE STRING "Local VU1 program profile directories to compile; never distributed")
-set(PS2X_VU_PROGRAM_SHARDS "8" CACHE STRING "Number of compilation units for compiled VU1 routines")
-set(PS2X_VU_PROGRAM_MAX_PAIRS "256" CACHE STRING
-    "Pairs of a compiled VU1 routine built as one function; longer routines are split, as optimizers slow down sharply on long functions")
 if(PS2X_VU_PROGRAM_PROFILES)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
-    if(NOT PS2X_VU_PROGRAM_SHARDS MATCHES "^[1-9][0-9]*$")
-        message(FATAL_ERROR "PS2X_VU_PROGRAM_SHARDS must be a positive integer")
-    endif()
-    if(NOT PS2X_VU_PROGRAM_MAX_PAIRS MATCHES "^[0-9]+$" OR PS2X_VU_PROGRAM_MAX_PAIRS LESS 128)
-        message(FATAL_ERROR "PS2X_VU_PROGRAM_MAX_PAIRS must be at least 128, the longest block")
-    endif()
+    # Enough files that several fit into memory at once: with MSVC one took 2.7 GB for a
+    # thousand pairs. Not a cache entry, which existing build trees would keep the old value of.
+    set(PS2X_VU_PROGRAM_SHARDS 16)
     set(PS2X_VU_PROGRAM_INCLUDE "${CMAKE_CURRENT_BINARY_DIR}/generated/vu_programs.inc")
     set(PS2X_VU_PROGRAM_EXTERN_INCLUDE "${CMAKE_CURRENT_BINARY_DIR}/generated/vu_programs_extern.inc")
     set(PS2X_VU_PROGRAM_STATES_INCLUDE "${CMAKE_CURRENT_BINARY_DIR}/generated/vu_programs_states.inc")
@@ -510,7 +504,6 @@ if(PS2X_VU_PROGRAM_PROFILES)
         OUTPUT ${PS2X_VU_PROGRAM_OUTPUTS}
         COMMAND "${Python3_EXECUTABLE}" "${PS2X_VU_PROGRAM_TOOLS}/compile_vu_programs.py"
                 --output "${PS2X_VU_PROGRAM_INCLUDE}" --shards ${PS2X_VU_PROGRAM_SHARDS}
-                --max-routine-pairs ${PS2X_VU_PROGRAM_MAX_PAIRS}
                 ${PS2X_VU_PROGRAM_PROFILES}
         DEPENDS "${PS2X_VU_PROGRAM_TOOLS}/compile_vu_programs.py" "${PS2X_VU_PROGRAM_TOOLS}/vu_flow_graph.py"
                 "${PS2X_VU_PROGRAM_TOOLS}/vu_static_schedule.py" "${PS2X_VU_PROGRAM_TOOLS}/vu_static_emit.py"

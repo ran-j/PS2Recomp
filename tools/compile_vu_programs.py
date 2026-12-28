@@ -26,8 +26,8 @@ MAX_BLOCK_PAIRS = 128
 # Pairs compiled as one function; longer routines are compiled in chunks.
 # Optimizers slow down sharply on long functions: MSVC 14.51 spent an hour
 # on one 498-pair routine, most of it in a single SSA pass, and 18 seconds
-# on 127 pairs.
-MAX_ROUTINE_PAIRS = 256
+# on 127 pairs. Longer chunks than this do not run any faster.
+MAX_ROUTINE_PAIRS = MAX_BLOCK_PAIRS
 BRANCHES = {0x20, 0x21, 0x24, 0x25, 0x28, 0x29, 0x2C, 0x2D, 0x2E, 0x2F}
 CONDITIONAL = {0x28, 0x29, 0x2C, 0x2D, 0x2E, 0x2F}
 CALLS = {0x21, 0x25}
@@ -331,14 +331,14 @@ def successors(terminator):
     return []
 
 
-def emit_routine(routine, name, max_pairs):
+def emit_routine(routine, name):
     pairs = routine.pairs
     # The entry block comes first; every other block is reached by goto.
     blocks = sorted(routine.blocks, key=lambda start: start != routine.entry)
     chunks = [blocks]
-    if sum(len(body) for body, _ in routine.blocks.values()) > max_pairs:
+    if sum(len(body) for body, _ in routine.blocks.values()) > MAX_ROUTINE_PAIRS:
         chunks = partition([routine.entry], lambda start: successors(routine.blocks[start][1]),
-                           lambda start: len(routine.blocks[start][0]), max_pairs)
+                           lambda start: len(routine.blocks[start][0]), MAX_ROUTINE_PAIRS)
     chunk_of = {start: index for index, chunk in enumerate(chunks) for start in chunk}
     # Where each chunk can be entered: its first block, then blocks other chunks branch to.
     entries = [[chunk[0]] for chunk in chunks]
@@ -428,9 +428,7 @@ def emit_routine(routine, name, max_pairs):
         lines.append("}")
         return tables + lines
 
-    # Optimizers take far longer than linear time on long functions, so a
-    # long routine is compiled as chunks of at most max_pairs pairs. A chunk
-    # hands over by returning 0x1CCEE, chunk CC entered at EE, which no PC is.
+    # A chunk hands over by returning 0x1CCEE, chunk CC entered at EE, which no PC is.
     for index, chunk in enumerate(chunks):
         lines += [f"static PS2_VU_CHUNK uint32_t {name}_c{index}(Run &run, uint64_t budgetEnd, uint32_t entry)",
                   "{", "    Frame p(run, budgetEnd);"]
@@ -462,7 +460,7 @@ def spread(sizes, shards):
     return assigned
 
 
-def schedule_routines(routines_of, names, max_pairs):
+def schedule_routines(routines_of, names):
     """The routines whose timing can be settled now.
 
     names gives each routine's name by its key. Returns {routine key: (writer,
@@ -475,7 +473,7 @@ def schedule_routines(routines_of, names, max_pairs):
         if key not in schedules:
             continue
         try:
-            writer = RoutineWriter("s" + name[1:], schedules[key], states, max_pairs)
+            writer = RoutineWriter("s" + name[1:], schedules[key], states, MAX_ROUTINE_PAIRS)
             scheduled[key] = (writer, writer.write())
         except Unsupported as reason:
             failed[key] = str(reason)
@@ -489,14 +487,10 @@ def main():
     parser.add_argument("--output", type=Path, required=True,
                         help="registry include; declarations and shards are written beside it")
     parser.add_argument("--shards", type=int, default=4)
-    parser.add_argument("--max-routine-pairs", type=int, default=MAX_ROUTINE_PAIRS,
-                        help="pairs compiled as one function; longer routines are cut into chunks")
     parser.add_argument("profiles", type=Path, nargs="*")
     args = parser.parse_args()
     if args.shards < 1:
         parser.error("--shards must be positive")
-    if args.max_routine_pairs < MAX_BLOCK_PAIRS:
-        parser.error(f"--max-routine-pairs must be at least {MAX_BLOCK_PAIRS}")
 
     images, entries = load_images(args.profiles, parser)
     routines = {}
@@ -517,8 +511,7 @@ def main():
     header = "// Generated from local VU1 microcode; do not distribute game data.\n"
     ordered = sorted(routines.items(), key=lambda item: (item[0][0], fnv(w for _, w in item[0][1])))
     names = [f"r_{fnv(w for _, w in key[1]):016x}_{i}" for i, (key, _) in enumerate(ordered)]
-    scheduled, states = schedule_routines(routines_of, {key: name for (key, _), name in zip(ordered, names)},
-                                          args.max_routine_pairs)
+    scheduled, states = schedule_routines(routines_of, {key: name for (key, _), name in zip(ordered, names)})
 
     registry = [header]
     externs = [header, "namespace ps2_vu_program::generated\n{\n"]
@@ -553,7 +546,7 @@ def main():
                      + ", ".join(str(i) for i in footprint) + "};\n")
         shard.append(f"extern const uint64_t {name}_words[] = {{"
                      + ", ".join(f"0x{routine.pairs[i].word:016x}ull" for i in footprint) + "};\n")
-        shard.append("\n".join(emit_routine(routine, name, args.max_routine_pairs)) + "\n\n")
+        shard.append("\n".join(emit_routine(routine, name)) + "\n\n")
     externs.append("}\n")
     for shard in shards:
         shard.append("}\n")
