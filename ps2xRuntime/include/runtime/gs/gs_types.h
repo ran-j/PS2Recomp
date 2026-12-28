@@ -124,6 +124,8 @@ struct GSFrameReg
     uint32_t fbw = 0;
     uint8_t psm = 0;
     uint32_t fbmsk = 0;
+
+    bool operator==(const GSFrameReg &) const = default;
 };
 
 struct GSZbufReg
@@ -131,6 +133,8 @@ struct GSZbufReg
     uint32_t zbp = 0;
     uint8_t psm = 0;
     bool zmask = false;
+
+    bool operator==(const GSZbufReg &) const = default;
 };
 
 struct GSScissorReg
@@ -139,6 +143,8 @@ struct GSScissorReg
     uint16_t x1 = 0;
     uint16_t y0 = 0;
     uint16_t y1 = 0;
+
+    bool operator==(const GSScissorReg &) const = default;
 };
 
 struct GSTex0Reg
@@ -155,12 +161,16 @@ struct GSTex0Reg
     uint8_t csm = 0;
     uint8_t csa = 0;
     uint8_t cld = 0;
+
+    bool operator==(const GSTex0Reg &) const = default;
 };
 
 struct GSXYOffsetReg
 {
     uint16_t ofx = 0;
     uint16_t ofy = 0;
+
+    bool operator==(const GSXYOffsetReg &) const = default;
 };
 
 struct GSTexaReg
@@ -168,6 +178,8 @@ struct GSTexaReg
     uint8_t ta0 = 0;
     bool aem = false;
     uint8_t ta1 = 0;
+
+    bool operator==(const GSTexaReg &) const = default;
 };
 
 struct GSTexClutReg
@@ -175,6 +187,8 @@ struct GSTexClutReg
     uint8_t cbw = 0;
     uint8_t cou = 0;
     uint16_t cov = 0;
+
+    bool operator==(const GSTexClutReg &) const = default;
 };
 
 struct GSContext
@@ -191,6 +205,8 @@ struct GSContext
     uint64_t alpha = 0;
     uint64_t test = 0;
     uint64_t fba = 0;
+
+    bool operator==(const GSContext &) const = default;
 };
 
 struct GSPrimReg
@@ -204,6 +220,8 @@ struct GSPrimReg
     bool fst = false;
     bool ctxt = false;
     bool fix = false;
+
+    bool operator==(const GSPrimReg &) const = default;
 };
 
 struct GSBitBltBuf
@@ -248,6 +266,9 @@ struct GSDrawState
     uint16_t textureWidth = 1;
     uint16_t textureHeight = 1;
     bool linearFilter = false;
+
+    // Not memcmp: the padding is whatever the memory held before.
+    bool operator==(const GSDrawState &) const = default;
 };
 
 struct GSPrimitiveBatch
@@ -255,6 +276,16 @@ struct GSPrimitiveBatch
     std::array<GSVertex, 3> vertices{};
     uint8_t vertexCount = 0;
     GSDrawState state{};
+};
+
+// Consecutive primitives in one state. Each has its own vertices: strips and
+// fans arrive taken apart. The data belongs to the caller.
+struct GSPrimitiveRun
+{
+    const GSDrawState *state = nullptr;
+    const GSVertex *vertices = nullptr;
+    uint32_t primitives = 0;
+    uint32_t verticesPerPrimitive = 0;
 };
 
 struct GSTransferCommand

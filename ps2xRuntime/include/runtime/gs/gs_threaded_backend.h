@@ -5,8 +5,8 @@
 #include <cstddef>
 #include <memory>
 
-// Owns submitted data until the worker consumes it. Observations and GS
-// completion barriers drain the ordered queue; presentation stays on its caller.
+// Owns submitted data until the worker consumes it. Observations drain the
+// ordered queue; presentation stays on its caller.
 class GSThreadedBackend final : public GSRasterBackend
 {
 public:
@@ -17,12 +17,14 @@ public:
     void Initialize(uint8_t *vram, uint32_t size) override;
     void Reset() override;
     void Submit(const GSPrimitiveBatch &batch) override;
+    void SubmitRun(const GSPrimitiveRun &run) override;
     void BeginTransfer(const GSTransferCommand &command) override;
     void UploadImage(const uint8_t *data, uint32_t size) override;
     void Flush() override;
     void TextureFlush() override;
     void Sync(GSSyncReason reason) override;
     PresentationFrame Present(const GSPresentationRequest &request) override;
+    GSPresentationTicket StartHostWork() override;
     bool SupportsPreparedPresentation() const override;
     bool QueuesPreparedPresentation() const override { return SupportsPreparedPresentation(); }
     GSPresentationTicket PreparePresentation(const GSPresentationRequest &request) override;

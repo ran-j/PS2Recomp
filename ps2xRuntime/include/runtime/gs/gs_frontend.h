@@ -10,6 +10,8 @@
 
 #include "runtime/gs/gs_backend.h"
 
+class GraphicsTap;
+
 struct GSDebugSnapshot
 {
     GSContext ctx[2]{};
@@ -96,7 +98,47 @@ struct GSDebugHistoryEntry
     bool usedPreferred = false;
 };
 
-class GS
+// What GS commands leave for the ones after them, besides local memory. These
+// are members of GS, kept apart to be copied from one to another.
+struct GSCommandState
+{
+    GSContext m_ctx[2];
+    GSPrimReg m_prim{};
+    GSPrimReg m_primRegister{};
+    GSPrimReg m_prmodeRegister{};
+
+    uint8_t m_curR = 0x80, m_curG = 0x80, m_curB = 0x80, m_curA = 0x80;
+    float m_curQ = 1.0f;
+    float m_curS = 0.0f, m_curT = 0.0f;
+    uint16_t m_curU = 0, m_curV = 0;
+    uint8_t m_curFog = 0;
+    uint8_t m_fogR = 0, m_fogG = 0, m_fogB = 0;
+
+    bool m_prmodecont = true;
+    bool m_pabe = false;
+    uint64_t m_scanmsk = 0;
+    uint64_t m_dimx = 0;
+    uint64_t m_dthe = 0;
+    uint64_t m_colclamp = 0;
+    GSTexaReg m_texa{0u, false, 0u};
+    GSTexClutReg m_texclut{0u, 0u, 0u};
+
+    GSBitBltBuf m_bitbltbuf{};
+    GSTrxPos m_trxpos{};
+    GSTrxReg m_trxreg{};
+    uint32_t m_trxdir = 3;
+
+    static constexpr int kMaxVerts = 6;
+    GSVertex m_vtxQueue[kMaxVerts];
+    int m_vtxCount = 0;
+    int m_vtxIndex = 0;
+
+    GSFrameReg m_preferredDisplaySourceFrame{};
+    uint32_t m_preferredDisplayDestFbp = 0;
+    bool m_hasPreferredDisplaySource = false;
+};
+
+class GS : private GSCommandState
 {
 public:
     GS();
@@ -105,6 +147,18 @@ public:
     void init(uint8_t *vram, uint32_t vramSize, struct GSRegisters *privRegs = nullptr);
     void reset();
     void setRasterBackend(std::unique_ptr<GSRasterBackend> backend);
+
+    struct State
+    {
+        GSCommandState commands;
+        std::vector<uint8_t> localMemory;
+    };
+    // For another GS to go on from here. Waits until the backend has run every
+    // command.
+    State saveState();
+    void loadState(const State &state);
+    // Off, primitives are dropped; registers and transfers work as ever.
+    void setDrawing(bool drawing) { m_drawing = drawing; }
 
     void processGIFPacket(const uint8_t *data, uint32_t sizeBytes);
     bool processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes);
@@ -130,6 +184,18 @@ public:
     void setDebugHistoryPaused(bool paused);
     bool getPreferredDisplaySource(GSFrameReg &outSource, uint32_t &outDestFbp) const;
     void latchHostPresentationFrame();
+    // The two halves of latching, for a caller that shows frames later. The
+    // first takes the picture as of the last GS command and may be called from
+    // the guest thread; it returns null when the backend cannot queue one. The
+    // second never waits for that thread, which may need a picture back.
+    GSPresentationTicket prepareHostPresentation();
+    void showHostPresentation(const GSPresentationTicket &ticket);
+    // Hands the host everything drawn so far, for a caller that knows nothing
+    // more is coming for a while. Does not wait for it: the ticket, if the
+    // backend has one, is ready when it is done, and shows nothing.
+    GSPresentationTicket startHostWork();
+    // Null to remove it. Not while the guest runs.
+    void setGraphicsTap(GraphicsTap *tap) { m_graphicsTap = tap; }
     bool copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
                                           uint32_t &outWidth,
                                           uint32_t &outHeight,
@@ -159,6 +225,11 @@ private:
                                    const uint8_t *data,
                                    uint32_t sizeBytes);
     void vertexKick(bool drawing);
+    void drawPrimitive(uint32_t vertexCount);
+    // Hands the drawn primitives to the backend: before anything else goes
+    // there, and before a call that can draw returns.
+    void flushDraws();
+    void decodeGIFPacket(const uint8_t *data, uint32_t sizeBytes);
 
     void recordDebugEventUnlocked(GSDebugHistoryEntry entry);
     GSDebugHistoryEntry makeDebugEventUnlocked(GSDebugEventKind kind) const;
@@ -170,10 +241,10 @@ private:
 
     void processImageData(const uint8_t *data, uint32_t sizeBytes);
     bool tryProcessNativeImageUploadPacket(const uint8_t *data, uint32_t sizeBytes);
-    GSPrimitiveBatch buildDrawBatch(int vertexCount) const;
-    void updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch);
+    GSDrawState buildDrawState() const;
+    void updatePreferredDisplaySourceForDraw();
     GSPresentationRequest buildPresentationRequestUnlocked() const;
-
+    void recordHostPresentation(PresentationFrame frame, bool waitForState);
 
     GSContext &activeContext();
 
@@ -184,44 +255,20 @@ private:
     mutable std::mutex m_backendLifetimeMutex;
     mutable std::mutex m_presentationMutex;
 
-    GSContext m_ctx[2];
-    GSPrimReg m_prim{};
-    GSPrimReg m_primRegister{};
-    GSPrimReg m_prmodeRegister{};
+    bool m_drawing = true;
 
-    uint8_t m_curR = 0x80, m_curG = 0x80, m_curB = 0x80, m_curA = 0x80;
-    float m_curQ = 1.0f;
-    float m_curS = 0.0f, m_curT = 0.0f;
-    uint16_t m_curU = 0, m_curV = 0;
-    uint8_t m_curFog = 0;
-    uint8_t m_fogR = 0, m_fogG = 0, m_fogB = 0;
-
-    bool m_prmodecont = true;
-    bool m_pabe = false;
-    uint64_t m_scanmsk = 0;
-    uint64_t m_dimx = 0;
-    uint64_t m_dthe = 0;
-    uint64_t m_colclamp = 0;
-    GSTexaReg m_texa{0u, false, 0u};
-    GSTexClutReg m_texclut{0u, 0u, 0u};
-
-    GSBitBltBuf m_bitbltbuf{};
-    GSTrxPos m_trxpos{};
-    GSTrxReg m_trxreg{};
-    uint32_t m_trxdir = 3;
-
-
-    static constexpr int kMaxVerts = 6;
-    GSVertex m_vtxQueue[kMaxVerts];
-    int m_vtxCount = 0;
-    int m_vtxIndex = 0;
+    // Primitives drawn in m_drawState and not handed over yet.
+    static constexpr size_t kMaxRunVertices = 4096;
+    std::vector<GSVertex> m_runVertices;
+    uint32_t m_runPrimitives = 0;
+    uint32_t m_runVerticesPerPrimitive = 0;
+    GSDrawState m_drawState{};
+    // Registers it is made from have been written since.
+    bool m_drawStateStale = true;
 
     std::vector<uint8_t> m_displaySnapshot;
     std::mutex m_snapshotMutex;
     uint32_t m_lastDisplayBaseBytes = 0;
-    GSFrameReg m_preferredDisplaySourceFrame{};
-    uint32_t m_preferredDisplayDestFbp = 0;
-    bool m_hasPreferredDisplaySource = false;
     std::vector<uint8_t> m_hostPresentationFrame;
     uint32_t m_hostPresentationWidth = 0;
     uint32_t m_hostPresentationHeight = 0;
@@ -243,6 +290,7 @@ private:
     bool m_debugHistoryPaused = true;
 
     std::unique_ptr<GSRasterBackend> m_backend;
+    GraphicsTap *m_graphicsTap = nullptr;
 };
 
 #endif
