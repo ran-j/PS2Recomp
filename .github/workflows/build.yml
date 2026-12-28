@@ -81,14 +81,21 @@ jobs:
         with:
           arch: ${{ matrix.arch }}
 
+      - name: VU1 program fixtures
+        shell: cmd
+        run: python -B ps2xTest\data\vu_programs.py build\vu-programs
+
       - name: Build
         shell: cmd
         run: |
-          cmake -B build
+          cmake -B build -DPS2X_VU_PROGRAM_PROFILES=%GITHUB_WORKSPACE:\=/%/build/vu-programs
           cmake --build build --config Release
 
       - name: Tests
         shell: cmd
+        env:
+          PS2_VU_PROGRAM_FIXTURES: build/vu-programs
+          PS2_VU_REQUIRE_PROGRAMS: 1
         run: |
           .\build\ps2xTest\Release\ps2x_tests.exe
       - name: Upload artifact
