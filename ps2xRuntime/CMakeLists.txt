@@ -482,6 +482,18 @@ if(PS2X_VU_PROGRAM_PROFILES)
     # Enough files that several fit into memory at once: with MSVC one took 2.7 GB for a
     # thousand pairs. Not a cache entry, which existing build trees would keep the old value of.
     set(PS2X_VU_PROGRAM_SHARDS 16)
+    # And no more of them at once than memory allows: MSVC takes 2 to 3 GB for each. A pool
+    # is for a whole target, but the rest of this one takes little.
+    get_target_property(PS2X_RUNTIME_POOL ps2_runtime JOB_POOL_COMPILE)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND CMAKE_GENERATOR MATCHES "Ninja" AND NOT PS2X_RUNTIME_POOL)
+        cmake_host_system_information(RESULT PS2X_HOST_MEMORY QUERY TOTAL_PHYSICAL_MEMORY) # MiB
+        math(EXPR PS2X_VU_PROGRAM_JOBS "${PS2X_HOST_MEMORY} / 3500")
+        if(PS2X_VU_PROGRAM_JOBS LESS 1)
+            set(PS2X_VU_PROGRAM_JOBS 1)
+        endif()
+        set_property(GLOBAL APPEND PROPERTY JOB_POOLS ps2_vu_programs=${PS2X_VU_PROGRAM_JOBS})
+        set_property(TARGET ps2_runtime PROPERTY JOB_POOL_COMPILE ps2_vu_programs)
+    endif()
     set(PS2X_VU_PROGRAM_INCLUDE "${CMAKE_CURRENT_BINARY_DIR}/generated/vu_programs.inc")
     set(PS2X_VU_PROGRAM_EXTERN_INCLUDE "${CMAKE_CURRENT_BINARY_DIR}/generated/vu_programs_extern.inc")
     set(PS2X_VU_PROGRAM_STATES_INCLUDE "${CMAKE_CURRENT_BINARY_DIR}/generated/vu_programs_states.inc")
