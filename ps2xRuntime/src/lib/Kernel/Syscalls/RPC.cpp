@@ -548,6 +548,10 @@ namespace ps2_syscalls
             request.endParameter = endParameter;
 
             iopResult = PS2IopTransport::handleRpc(runtime, rdram, ctx, request);
+            if ((mode & kSifRpcModeNowait) == 0u)
+            {
+                runtime->eeScheduler().accountCycles(kSifRpcRoundTripCycles);
+            }
 
             if (iopResult.signalNowaitCompletion &&
                 (mode & kSifRpcModeNowait) != 0u)

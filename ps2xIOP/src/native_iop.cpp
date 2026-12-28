@@ -48,6 +48,12 @@ namespace ps2x::iop
                 iop.step(left, right);
         }
 
+        void render(int16_t *frames, uint32_t count)
+        {
+            for (uint32_t index = 0; index < count; ++index)
+                iop.step(frames[index * 2u], frames[index * 2u + 1u]);
+        }
+
         bool audioRunning() const
         {
             return rendered && std::chrono::steady_clock::now() - lastRender < std::chrono::milliseconds(250);
@@ -191,12 +197,17 @@ namespace ps2x::iop
     {
         {
             std::lock_guard lock(m_impl->mutex);
-            for (uint32_t index = 0; index < count; ++index)
-                m_impl->iop.step(frames[index * 2u], frames[index * 2u + 1u]);
+            m_impl->render(frames, count);
             m_impl->rendered = true;
             m_impl->lastRender = std::chrono::steady_clock::now();
         }
         m_impl->progressed.notify_all();
+    }
+
+    void NativeIop::renderOffline(int16_t *frames, uint32_t count)
+    {
+        std::lock_guard lock(m_impl->mutex);
+        m_impl->render(frames, count);
     }
 
     bool NativeIop::active() const
