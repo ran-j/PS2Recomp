@@ -1025,6 +1025,42 @@ namespace
     }
 }
 
+namespace
+{
+    // _wmemcopy and _wmemset move whole words, but their size is in bytes.
+    bool testSysclibWordCopyAndSetTakeBytes()
+    {
+        IopMemory memory;
+        IopSysclib sysclib(memory);
+        constexpr uint32_t kSource = 0x20000u;
+        constexpr uint32_t kDestination = 0x21000u;
+        constexpr uint32_t kSentinel = 0xDEADBEEFu;
+        for (uint32_t i = 0; i < 8u; ++i)
+        {
+            memory.write32(kSource + i * 4u, 0x1000u + i);
+            memory.write32(kDestination + i * 4u, kSentinel);
+        }
+
+        IopCpuState cpu{};
+        cpu.gpr[4] = kDestination;
+        cpu.gpr[5] = kSource;
+        cpu.gpr[6] = 16u; // bytes: four words
+        if (!expect(sysclib.dispatchImport(40u, cpu), "sysclib:40 (_wmemcopy) was not handled") ||
+            !expect(cpu.gpr[2] == kDestination, "_wmemcopy did not return the destination") ||
+            !expect(memory.read32(kDestination + 12u) == 0x1003u, "_wmemcopy did not copy the last word") ||
+            !expect(memory.read32(kDestination + 16u) == kSentinel, "_wmemcopy copied past its byte count"))
+            return false;
+
+        cpu = {};
+        cpu.gpr[4] = kDestination;
+        cpu.gpr[5] = 0x55AA55AAu;
+        cpu.gpr[6] = 8u; // bytes: two words
+        return expect(sysclib.dispatchImport(41u, cpu), "sysclib:41 (_wmemset) was not handled") &&
+               expect(memory.read32(kDestination + 4u) == 0x55AA55AAu, "_wmemset did not fill the second word") &&
+               expect(memory.read32(kDestination + 8u) == 0x1002u, "_wmemset wrote past its byte count");
+    }
+}
+
 int main()
 {
     if (!testLoadcoreRebootLibraryMode() || !testCdvdSpecialControl() || !testCdvdReadClock() || !testCdvdSearchFile() ||
@@ -1034,7 +1070,8 @@ int main()
         !testSpu2AutoDmaCompletesAtPlaybackRate() ||
         !testDmacmanDrivesSio2Dma() || !testSio2DualShock2() || !testSifGetOtherData() || !testUnalignedLoadPair() ||
         !testRpcServerKeepsItsThreadPriority() || !testReleaseWaitThreadInterruptsTheWait() || !testDeleteThreadOnlyDeletesDormantThreads() || !testModuleStartArgumentsBuildArgv() ||
-        !testPrintfAndSprintfExpandArguments() || !testLookCtypeTableClassifiesCharacters())
+        !testPrintfAndSprintfExpandArguments() || !testLookCtypeTableClassifiesCharacters() ||
+        !testSysclibWordCopyAndSetTakeBytes())
         return 1;
     std::cout << "ps2xIOP import tests passed\n";
     return 0;
