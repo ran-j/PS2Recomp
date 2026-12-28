@@ -8,6 +8,7 @@
 #include "../../ps2xRuntime/src/lib/vu/ps2_vu1_fmac_neon.h"
 #include "../../ps2xRuntime/src/lib/vu/ps2_vu1_region.h"
 #include "../../ps2xRuntime/src/lib/vu/ps2_vu1_loop_plan.h"
+#include "../../ps2xRuntime/src/lib/vu/ps2_vu1_upper_engine.h"
 
 #include <cfenv>
 #include <cmath>
@@ -3604,7 +3605,8 @@ void register_ps2_vu1_tests()
                 {0.0f, 3.0f, 1.0f, 0x40u},
                 {-0.0f, 3.0f, 1.0f, 0xc0u},
                 {minimum, 0.5f, 1.0f, 0x140u},
-                {maximum, 2.0f, -maximum, 0x200u},
+                // A product rounded on its own is cut to the maximum, and cancels out.
+                {maximum, 2.0f, -maximum, ps2_vu_detail::upper::kFusedProductSum ? 0x200u : 0x241u},
             };
             for (const auto &input : inputs)
             {

@@ -400,6 +400,7 @@ add_library(ps2_runtime STATIC
     src/lib/vu/ps2_vu1_capture.cpp
     src/lib/vu/ps2_vu1_cache.cpp
     src/lib/vu/ps2_vu1_program.cpp
+    src/lib/vu/ps2_vu1_scheduled.cpp
     src/lib/games_database.cpp
 )
 
@@ -465,6 +466,14 @@ if(PS2X_VU_AOT_IMAGES OR PS2X_VU_AOT_PAIR_IMAGES OR PS2X_VU_AOT_LOOP_IMAGES)
     endif()
 endif()
 
+# Scheduled VU1 routines need SSE4.1 on x86, which MSVC always offers.
+set(PS2X_VU_PROGRAM_OPTIONS)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU" AND NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    list(APPEND PS2X_VU_PROGRAM_OPTIONS "-msse4.1")
+    set_source_files_properties(src/lib/vu/ps2_vu1_program.cpp src/lib/vu/ps2_vu1_scheduled.cpp
+        PROPERTIES COMPILE_OPTIONS "-msse4.1")
+endif()
+
 # Whole VU1 routines, compiled from PS2_VU_PROGRAM_PROFILE recordings.
 set(PS2X_VU_PROGRAM_PROFILES "" CACHE STRING "Local VU1 program profile directories to compile; never distributed")
 set(PS2X_VU_PROGRAM_SHARDS "8" CACHE STRING "Number of compilation units for compiled VU1 routines")
@@ -480,34 +489,47 @@ if(PS2X_VU_PROGRAM_PROFILES)
     endif()
     set(PS2X_VU_PROGRAM_INCLUDE "${CMAKE_CURRENT_BINARY_DIR}/generated/vu_programs.inc")
     set(PS2X_VU_PROGRAM_EXTERN_INCLUDE "${CMAKE_CURRENT_BINARY_DIR}/generated/vu_programs_extern.inc")
+    set(PS2X_VU_PROGRAM_STATES_INCLUDE "${CMAKE_CURRENT_BINARY_DIR}/generated/vu_programs_states.inc")
     set(PS2X_VU_PROGRAM_SOURCES)
+    set(PS2X_VU_SCHEDULED_SOURCES)
     math(EXPR PS2X_VU_PROGRAM_LAST_SHARD "${PS2X_VU_PROGRAM_SHARDS} - 1")
     foreach(SHARD RANGE ${PS2X_VU_PROGRAM_LAST_SHARD})
         list(APPEND PS2X_VU_PROGRAM_SOURCES "${CMAKE_CURRENT_BINARY_DIR}/generated/vu_programs_${SHARD}.cpp")
+        list(APPEND PS2X_VU_SCHEDULED_SOURCES
+            "${CMAKE_CURRENT_BINARY_DIR}/generated/vu_programs_scheduled_${SHARD}.cpp")
     endforeach()
     set(PS2X_VU_PROGRAM_LISTS)
     foreach(PROFILE ${PS2X_VU_PROGRAM_PROFILES})
         list(APPEND PS2X_VU_PROGRAM_LISTS "${PROFILE}/entries.txt")
     endforeach()
+    set(PS2X_VU_PROGRAM_OUTPUTS "${PS2X_VU_PROGRAM_INCLUDE}" "${PS2X_VU_PROGRAM_EXTERN_INCLUDE}"
+        "${PS2X_VU_PROGRAM_STATES_INCLUDE}" ${PS2X_VU_PROGRAM_SOURCES} ${PS2X_VU_SCHEDULED_SOURCES})
+    set(PS2X_VU_PROGRAM_TOOLS "${CMAKE_CURRENT_SOURCE_DIR}/../tools")
     add_custom_command(
-        OUTPUT "${PS2X_VU_PROGRAM_INCLUDE}" "${PS2X_VU_PROGRAM_EXTERN_INCLUDE}" ${PS2X_VU_PROGRAM_SOURCES}
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/compile_vu_programs.py"
+        OUTPUT ${PS2X_VU_PROGRAM_OUTPUTS}
+        COMMAND "${Python3_EXECUTABLE}" "${PS2X_VU_PROGRAM_TOOLS}/compile_vu_programs.py"
                 --output "${PS2X_VU_PROGRAM_INCLUDE}" --shards ${PS2X_VU_PROGRAM_SHARDS}
                 --max-routine-pairs ${PS2X_VU_PROGRAM_MAX_PAIRS}
                 ${PS2X_VU_PROGRAM_PROFILES}
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../tools/compile_vu_programs.py" ${PS2X_VU_PROGRAM_LISTS}
+        DEPENDS "${PS2X_VU_PROGRAM_TOOLS}/compile_vu_programs.py" "${PS2X_VU_PROGRAM_TOOLS}/vu_flow_graph.py"
+                "${PS2X_VU_PROGRAM_TOOLS}/vu_static_schedule.py" "${PS2X_VU_PROGRAM_TOOLS}/vu_static_emit.py"
+                ${PS2X_VU_PROGRAM_LISTS}
         VERBATIM)
-    add_custom_target(ps2_vu_programs DEPENDS "${PS2X_VU_PROGRAM_INCLUDE}"
-                      "${PS2X_VU_PROGRAM_EXTERN_INCLUDE}" ${PS2X_VU_PROGRAM_SOURCES})
+    add_custom_target(ps2_vu_programs DEPENDS ${PS2X_VU_PROGRAM_OUTPUTS})
     add_dependencies(ps2_runtime ps2_vu_programs)
-    target_sources(ps2_runtime PRIVATE ${PS2X_VU_PROGRAM_SOURCES})
+    target_sources(ps2_runtime PRIVATE ${PS2X_VU_PROGRAM_SOURCES} ${PS2X_VU_SCHEDULED_SOURCES})
     set_source_files_properties(src/lib/vu/ps2_vu1_program.cpp PROPERTIES COMPILE_DEFINITIONS
         "PS2X_VU_PROGRAM_INCLUDE=\"${PS2X_VU_PROGRAM_INCLUDE}\";PS2X_VU_PROGRAM_EXTERN_INCLUDE=\"${PS2X_VU_PROGRAM_EXTERN_INCLUDE}\"")
-    set_source_files_properties(${PS2X_VU_PROGRAM_SOURCES} PROPERTIES
+    set_source_files_properties(src/lib/vu/ps2_vu1_scheduled.cpp PROPERTIES COMPILE_DEFINITIONS
+        "PS2X_VU_PROGRAM_STATES_INCLUDE=\"${PS2X_VU_PROGRAM_STATES_INCLUDE}\"")
+    set_source_files_properties(${PS2X_VU_PROGRAM_SOURCES} ${PS2X_VU_SCHEDULED_SOURCES} PROPERTIES
         SKIP_UNITY_BUILD_INCLUSION ON
         INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/vu")
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
         set_source_files_properties(${PS2X_VU_PROGRAM_SOURCES} PROPERTIES COMPILE_OPTIONS "-g0")
+        # GCC would otherwise fuse a MULA and the ADD after it, which VU1 rounds one by one.
+        set_source_files_properties(${PS2X_VU_SCHEDULED_SOURCES} PROPERTIES
+            COMPILE_OPTIONS "-g0;-ffp-contract=off;${PS2X_VU_PROGRAM_OPTIONS}")
     endif()
 endif()
 

@@ -5,6 +5,8 @@ Inputs are directories written by a run with PS2_VU_PROGRAM_PROFILE set: 16 KiB
 VU1 code images named vu1-<hash>.code and an entries.txt of "<hash> <pc>"
 lines. A routine is the code reachable from one entry through branches; calls
 and register jumps end it, and their targets become routines of their own.
+VU0's 4 KiB are recorded as the start of such an image, and VU0 runs the
+routines that need nothing only VU1 has.
 The output is generated from game microcode and must stay local.
 """
 
@@ -12,8 +14,13 @@ import argparse
 import struct
 from pathlib import Path
 
+from vu_flow_graph import partition
+from vu_static_emit import RoutineWriter, StateTable
+from vu_static_schedule import Unsupported, lower_usage, schedule_all
+
 CODE_SIZE = 16384
 PAIRS = CODE_SIZE // 8
+VU0_PAIRS = 4096 // 8
 # Run::kMaxBlockPairs: each block reserves flag queue room for its pairs.
 MAX_BLOCK_PAIRS = 128
 # Pairs compiled as one function; longer routines are compiled in chunks.
@@ -33,6 +40,9 @@ EFU_SPECIAL = set(range(0x70, 0x77)) | set(range(0x78, 0x7F))
 LOWER_SPECIAL = {0x30, 0x31, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D,
                  0x3E, 0x3F, 0x64, 0x68, 0x69, 0x6C} | EFU_SPECIAL
 FDIV_SPECIAL = {0x38, 0x39, 0x3A, 0x3B}
+# What VU0 does in its own way or not at all: its memory is another one and
+# smaller, so a register jump wraps sooner, and it has no EFU and no XGKICK.
+VU1_ONLY = {"load", "store", "jump", "efu", "waitp", "mfp", "xgkick"}
 
 
 def upper_supported(upper):
@@ -286,6 +296,15 @@ class Routine:
                 indices.add(terminator[1])
         return sorted(indices)
 
+    def runs_on_either_unit(self):
+        """Whether VU0 can run it as well, where the code ends after VU0_PAIRS."""
+        if max([*self.footprint(), *self.calls]) >= VU0_PAIRS - 1:
+            return False
+        compiled = [self.pairs[index] for body, _ in self.blocks.values() for index in body]
+        # Only the status flag instructions have no usage, and they are the same on both.
+        usages = [lower_usage(pair.lower) for pair in compiled if not pair.immediate]
+        return not any(usage and usage.kind in VU1_ONLY for usage in usages)
+
     def key(self):
         return (self.entry, tuple((i, self.pairs[i].word) for i in self.footprint()))
 
@@ -312,88 +331,14 @@ def successors(terminator):
     return []
 
 
-def loops(routine):
-    """Each block's strongly connected component, as a frozenset of block starts."""
-    # Tarjan's algorithm without recursion: a routine can chain over a
-    # thousand blocks, deeper than Python's recursion limit.
-    index, low, stack, on_stack, component = {}, {}, [], set(), {}
-    path = []
-
-    def enter(start):
-        index[start] = low[start] = len(index)
-        stack.append(start)
-        on_stack.add(start)
-        path.append((start, iter(successors(routine.blocks[start][1]))))
-
-    for root in sorted(routine.blocks):
-        if root in index:
-            continue
-        enter(root)
-        while path:
-            start, targets = path[-1]
-            target = next(targets, None)
-            if target is not None:
-                if target not in index:
-                    enter(target)
-                elif target in on_stack:
-                    low[start] = min(low[start], index[target])
-                continue
-            path.pop()
-            if path:
-                parent = path[-1][0]
-                low[parent] = min(low[parent], low[start])
-            if low[start] == index[start]:
-                members = []
-                while True:
-                    member = stack.pop()
-                    on_stack.discard(member)
-                    members.append(member)
-                    if member == start:
-                        break
-                for member in members:
-                    component[member] = frozenset(members)
-    return component
-
-
-def partition(routine, max_pairs):
-    """Cut a routine's blocks, in depth-first order, into runs of at most max_pairs pairs.
-
-    A loop that fits in one run stays in one, so that no iteration changes chunks.
-    """
-    order, seen, work = [], set(), [routine.entry]
-    while work:
-        start = work.pop()
-        if start in seen:
-            continue
-        seen.add(start)
-        order.append(start)
-        work.extend(reversed(successors(routine.blocks[start][1])))
-    component = loops(routine)
-    size_of = lambda starts: sum(len(routine.blocks[start][0]) for start in starts)
-    chunks, size, placed = [[]], 0, set()
-    for start in order:
-        if start in placed:
-            continue
-        unit = [start]
-        if len(component[start]) > 1 and size_of(component[start]) <= max_pairs:
-            unit = [member for member in order if member in component[start]]
-        pairs = size_of(unit)
-        if chunks[-1] and size + pairs > max_pairs:
-            chunks.append([])
-            size = 0
-        chunks[-1].extend(unit)
-        placed.update(unit)
-        size += pairs
-    return chunks
-
-
 def emit_routine(routine, name, max_pairs):
     pairs = routine.pairs
     # The entry block comes first; every other block is reached by goto.
     blocks = sorted(routine.blocks, key=lambda start: start != routine.entry)
     chunks = [blocks]
     if sum(len(body) for body, _ in routine.blocks.values()) > max_pairs:
-        chunks = partition(routine, max_pairs)
+        chunks = partition([routine.entry], lambda start: successors(routine.blocks[start][1]),
+                           lambda start: len(routine.blocks[start][0]), max_pairs)
     chunk_of = {start: index for index, chunk in enumerate(chunks) for start in chunk}
     # Where each chunk can be entered: its first block, then blocks other chunks branch to.
     entries = [[chunk[0]] for chunk in chunks]
@@ -506,6 +451,39 @@ def emit_routine(routine, name, max_pairs):
     return tables + lines
 
 
+def spread(sizes, shards):
+    """Assign each named routine to a shard, given the routines' pair counts."""
+    # Compile time follows pair count, so fill the lightest shard first,
+    # biggest routines first.
+    load, assigned = [0] * shards, {}
+    for name, size in sorted(sizes.items(), key=lambda item: (-item[1], item[0])):
+        assigned[name] = lightest = load.index(min(load))
+        load[lightest] += size
+    return assigned
+
+
+def schedule_routines(routines_of, names, max_pairs):
+    """The routines whose timing can be settled now.
+
+    names gives each routine's name by its key. Returns {routine key: (writer,
+    code lines)} and the table of the pipeline states they pass on.
+    """
+    schedules, failed = schedule_all(routines_of)
+    states = StateTable({state for schedule in schedules.values() for _, state in schedule.exits})
+    scheduled = {}
+    for key, name in names.items():
+        if key not in schedules:
+            continue
+        try:
+            writer = RoutineWriter("s" + name[1:], schedules[key], states, max_pairs)
+            scheduled[key] = (writer, writer.write())
+        except Unsupported as reason:
+            failed[key] = str(reason)
+    for key, reason in failed.items():
+        print(f"compile_vu_programs: {names[key]} at {pc(key[0])} is not scheduled: {reason}")
+    return scheduled, states
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True,
@@ -522,16 +500,16 @@ def main():
 
     images, entries = load_images(args.profiles, parser)
     routines = {}
+    routines_of = {name: {} for name in images}
     for name, entry in entries:
         pairs = images[name]
-        work, seen = [entry], set()
+        work, seen = [entry], routines_of[name]
         while work:
             start = work.pop()
             if start in seen or start >= PAIRS:
                 continue
-            seen.add(start)
             routine = Routine(pairs, start)
-            routines.setdefault(routine.key(), routine)
+            seen[start] = routines.setdefault(routine.key(), routine)
             work.extend(routine.calls)
 
     output = args.output
@@ -539,26 +517,37 @@ def main():
     header = "// Generated from local VU1 microcode; do not distribute game data.\n"
     ordered = sorted(routines.items(), key=lambda item: (item[0][0], fnv(w for _, w in item[0][1])))
     names = [f"r_{fnv(w for _, w in key[1]):016x}_{i}" for i, (key, _) in enumerate(ordered)]
+    scheduled, states = schedule_routines(routines_of, {key: name for (key, _), name in zip(ordered, names)},
+                                          args.max_routine_pairs)
 
     registry = [header]
     externs = [header, "namespace ps2_vu_program::generated\n{\n"]
     shards = [[header, '#include "ps2_vu1_program.h"\n\n', "namespace ps2_vu_program::generated\n{\n"]
               for _ in range(args.shards)]
-    # Compile time follows pair count, so fill the lightest shard first,
-    # biggest routines first.
-    load = [0] * args.shards
-    assigned = {}
-    for (key, routine), name in sorted(zip(ordered, names), key=lambda item: (-len(item[0][1].footprint()), item[1])):
-        lightest = load.index(min(load))
-        assigned[name] = lightest
-        load[lightest] += len(routine.footprint())
+    scheduled_shards = [[header, '#include "ps2_vu1_scheduled.h"\n\n#if PS2_VU_SCHEDULED\n',
+                         "namespace ps2_vu_program::generated\n{\nusing namespace simd;\nusing namespace scheduled;\n\n"]
+                        for _ in range(args.shards)]
+    assigned = spread({name: len(routine.footprint()) for (_, routine), name in zip(ordered, names)}, args.shards)
+    scheduled_assigned = spread({writer.name: writer.schedule.pairs_scheduled() for writer, _ in scheduled.values()},
+                                args.shards)
     for (key, routine), name in zip(ordered, names):
         footprint = routine.footprint()
         externs.append(f"extern const uint16_t {name}_pairs[];\n")
         externs.append(f"extern const uint64_t {name}_words[];\n")
         externs.append(f"uint32_t {name}(Run &, uint64_t);\n")
+        timed = "nullptr, nullptr, 0u"
+        if key in scheduled:
+            writer, lines = scheduled[key]
+            timed = f"PS2_VU_SCHEDULED_ENTRY({writer.name}, {writer.margin}u)"
+            externs.append(f"uint32_t {writer.name}(ScheduledRun &, uint32_t);\n")
+            externs.append(f"extern const uint8_t {writer.name}_entries[];\n")
+            shard = scheduled_shards[scheduled_assigned[writer.name]]
+            shard.append(f"extern const uint8_t {writer.name}_entries[] = {{"
+                         + ", ".join(f"{entry}u" for entry in writer.entry_table()) + "};\n")
+            shard.append("\n".join(lines) + "\n\n")
+        either = "true" if routine.runs_on_either_unit() else "false"
         registry.append(f"{{{pc(routine.entry)}, {len(footprint)}u, generated::{name}_pairs, "
-                        f"generated::{name}_words, &generated::{name}}},\n")
+                        f"generated::{name}_words, {either}, &generated::{name}, {timed}}},\n")
         shard = shards[assigned[name]]
         shard.append(f"extern const uint16_t {name}_pairs[] = {{"
                      + ", ".join(str(i) for i in footprint) + "};\n")
@@ -573,13 +562,19 @@ def main():
             shard.insert(2, "#if defined(_MSC_VER)\n#define PS2_VU_CHUNK __declspec(noinline)\n#else\n"
                             "#define PS2_VU_CHUNK __attribute__((noinline))\n#endif\n\n")
 
+    for shard in scheduled_shards:
+        shard.append("}\n#endif\n")
+
     output.write_text("".join(registry))
     output.with_name(output.stem + "_extern.inc").write_text("".join(externs))
+    output.with_name(output.stem + "_states.inc").write_text(header + states.write())
     for index, shard in enumerate(shards):
         output.with_name(f"{output.stem}_{index}.cpp").write_text("".join(shard))
+    for index, shard in enumerate(scheduled_shards):
+        output.with_name(f"{output.stem}_scheduled_{index}.cpp").write_text("".join(shard))
     pair_total = sum(len(r.footprint()) for r in routines.values())
     print(f"compile_vu_programs: {len(routines)} routines, {pair_total} pairs from "
-          f"{len(entries)} entries in {len(images)} images")
+          f"{len(entries)} entries in {len(images)} images; {len(scheduled)} routines scheduled")
 
 
 if __name__ == "__main__":

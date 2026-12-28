@@ -24,6 +24,8 @@ namespace
 {
     constexpr uint32_t kWideBudget = 65536u;
     constexpr uint32_t kKickQword = 0x3F0u;
+    // With all four sticky FMAC bits set, a program runs its scheduled routines.
+    constexpr uint32_t kSticky = 0x3C0u;
 
     struct ProgramEntry
     {
@@ -82,9 +84,10 @@ namespace
         }
     }
 
-    VU1State initialState()
+    VU1State initialState(uint32_t status = 0u)
     {
         VU1State state{};
+        state.status = status;
         for (uint32_t reg = 1u; reg < 32u; ++reg)
             for (uint32_t lane = 0u; lane < 4u; ++lane)
                 state.vf[reg][lane] = pattern(reg * 4u + lane);
@@ -117,45 +120,65 @@ namespace
         return data;
     }
 
+    using Unit = VU1Interpreter::Unit;
+
     struct Side
     {
         PS2Memory mem;
         GS gs;
         VU1Interpreter vu;
         std::vector<std::vector<uint8_t>> packets;
+        const bool vu1;
+        const uint32_t codeSize, dataSize;
 
-        bool initialize(const std::vector<uint8_t> &code, bool compiled)
+        explicit Side(Unit unit = Unit::VU1)
+            : vu(unit), vu1(unit == Unit::VU1), codeSize(vu1 ? PS2_VU1_CODE_SIZE : PS2_VU0_CODE_SIZE),
+              dataSize(vu1 ? PS2_VU1_DATA_SIZE : PS2_VU0_DATA_SIZE)
+        {
+        }
+
+        uint8_t *code() { return vu1 ? mem.getVU1Code() : mem.getVU0Code(); }
+        uint8_t *data() { return vu1 ? mem.getVU1Data() : mem.getVU0Data(); }
+
+        // VU0 gets the start of the code and of the data.
+        void upload(const std::vector<uint8_t> &image)
+        {
+            std::memcpy(code(), image.data(), codeSize);
+            vu1 ? mem.markVU1CodeModified() : mem.markVU0CodeModified();
+        }
+
+        bool initialize(const std::vector<uint8_t> &image, bool compiled)
         {
             if (!mem.initialize())
                 return false;
             gs.init(mem.getGSVRAM(), static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &mem.gs());
-            std::memcpy(mem.getVU1Code(), code.data(), PS2_VU1_CODE_SIZE);
-            mem.markVU1CodeModified();
+            upload(image);
             mem.setGifPacketCallback([this](const uint8_t *data, uint32_t size)
                                      { packets.emplace_back(data, data + size); });
             vu.setCompiledExecutionEnabled(compiled);
             return true;
         }
 
-        void reset(const VU1State &initial, const std::vector<uint8_t> &data)
+        const ps2_vu_program::Entry *routine(uint32_t pc)
+        {
+            return ps2_vu_program::find(code(), codeSize, pc,
+                                        vu1 ? mem.getVU1CodeGeneration() : mem.getVU0CodeGeneration());
+        }
+
+        void reset(const VU1State &initial, const std::vector<uint8_t> &contents)
         {
             vu.reset();
             vu.state() = initial;
-            std::memcpy(mem.getVU1Data(), data.data(), PS2_VU1_DATA_SIZE);
+            std::memcpy(data(), contents.data(), dataSize);
             packets.clear();
         }
 
         void start(uint32_t pc, uint32_t cycles)
         {
-            vu.execute(mem.getVU1Code(), PS2_VU1_CODE_SIZE, mem.getVU1Data(), PS2_VU1_DATA_SIZE, gs, &mem,
-                       pc, 0u, 0u, cycles);
+            vu.execute(code(), codeSize, data(), dataSize, gs, &mem, pc, 0u, 0u, cycles);
         }
 
-        void resume(uint32_t cycles)
-        {
-            vu.resume(mem.getVU1Code(), PS2_VU1_CODE_SIZE, mem.getVU1Data(), PS2_VU1_DATA_SIZE, gs, &mem,
-                      0u, 0u, cycles);
-        }
+        void resume(uint32_t cycles) { vu.resume(code(), codeSize, data(), dataSize, gs, &mem, 0u, 0u, cycles); }
 
         uint64_t cycles() const { return vu.state().cycles; }
     };
@@ -163,8 +186,7 @@ namespace
     bool same(Side &native, Side &oracle)
     {
         return std::memcmp(&native.vu.state(), &oracle.vu.state(), sizeof(VU1State)) == 0 &&
-               std::memcmp(native.mem.getVU1Data(), oracle.mem.getVU1Data(), PS2_VU1_DATA_SIZE) == 0 &&
-               native.packets == oracle.packets;
+               std::memcmp(native.data(), oracle.data(), native.dataSize) == 0 && native.packets == oracle.packets;
     }
 
     std::string describe(const ProgramEntry &entry, uint64_t budget, const Side &oracle)
@@ -217,8 +239,8 @@ namespace
         for (const auto &[name, x, y] : {std::tuple{"q", &a.q, &b.q}, {"p", &a.p, &b.p}, {"i", &a.i, &b.i}})
             if (differs(x, y, sizeof(float)))
                 text << ' ' << name;
-        for (uint32_t qword = 0u; qword < PS2_VU1_DATA_SIZE / 16u; ++qword)
-            if (differs(native.mem.getVU1Data() + qword * 16u, oracle.mem.getVU1Data() + qword * 16u, 16u))
+        for (uint32_t qword = 0u; qword < native.dataSize / 16u; ++qword)
+            if (differs(native.data() + qword * 16u, oracle.data() + qword * 16u, 16u))
             {
                 text << " data qword 0x" << std::hex << qword << std::dec;
                 break;
@@ -243,19 +265,20 @@ namespace
         return false;
     }
 
-    void checkEntry(TestCase &t, const ProgramEntry &entry, bool require)
+    // Returns whether the entry has a scheduled routine.
+    bool checkEntry(TestCase &t, const ProgramEntry &entry, bool require, uint32_t status, Unit unit = Unit::VU1)
     {
-        Side native, oracle;
+        Side native(unit), oracle(unit);
         if (!native.initialize(entry.code, true) || !oracle.initialize(entry.code, false))
         {
             t.Fail("VU1 fixtures should initialize");
-            return;
+            return false;
         }
+        const auto *const routine = native.routine(entry.pc);
+        const bool scheduled = routine != nullptr && routine->scheduled != nullptr;
         if (require)
-            t.IsTrue(ps2_vu_program::find(native.mem.getVU1Code(), PS2_VU1_CODE_SIZE, entry.pc,
-                                          native.mem.getVU1CodeGeneration()) != nullptr,
-                     describe(entry, 0u, oracle) + ": the entry has a compiled routine");
-        const VU1State initial = initialState();
+            t.IsTrue(routine != nullptr, describe(entry, 0u, oracle) + ": the entry has a compiled routine");
+        const VU1State initial = initialState(status);
         const std::vector<uint8_t> data = initialData();
 
         // One uninterrupted run gives the cycle the program ends on.
@@ -264,13 +287,15 @@ namespace
         oracle.start(entry.pc, kWideBudget);
         native.start(entry.pc, kWideBudget);
         const uint64_t end = oracle.cycles();
+        t.Equals(native.vu.scheduledPairsExecuted() != 0u, scheduled && status == kSticky,
+                 describe(entry, kWideBudget, oracle) + ": ran scheduled exactly when it can");
         if (!check(t, end < kWideBudget, describe(entry, kWideBudget, oracle) + ": the program ends") ||
             !matches(t, native, oracle, describe(entry, kWideBudget, oracle) + ": uninterrupted run"))
-            return;
+            return scheduled;
         if (require)
             t.IsTrue(native.vu.compiledPairsExecuted() != 0u, describe(entry, kWideBudget, oracle) + ": ran compiled");
         const VU1State finalState = oracle.vu.state();
-        const std::vector<uint8_t> finalData(oracle.mem.getVU1Data(), oracle.mem.getVU1Data() + PS2_VU1_DATA_SIZE);
+        const std::vector<uint8_t> finalData(oracle.data(), oracle.data() + oracle.dataSize);
         const auto finalPackets = oracle.packets;
 
         // A budget the program outlasts stops it at a block boundary and the
@@ -290,7 +315,7 @@ namespace
             oracle.start(entry.pc, static_cast<uint32_t>(budget));
             native.start(entry.pc, static_cast<uint32_t>(budget));
             if (!matches(t, native, oracle, describe(entry, budget, oracle) + ": stopped by the budget"))
-                return;
+                return scheduled;
             for (uint32_t slice : {1u, 2u, 3u, 5u, 8u, 13u, kWideBudget})
             {
                 while (oracle.cycles() < end)
@@ -299,16 +324,17 @@ namespace
                     oracle.resume(cycles);
                     native.resume(cycles);
                     if (!matches(t, native, oracle, describe(entry, budget, oracle) + ": resumed"))
-                        return;
+                        return scheduled;
                     if (slice != kWideBudget)
                         break;
                 }
             }
             t.IsTrue(std::memcmp(&oracle.vu.state(), &finalState, sizeof(VU1State)) == 0 &&
-                         std::memcmp(oracle.mem.getVU1Data(), finalData.data(), PS2_VU1_DATA_SIZE) == 0 &&
+                         std::memcmp(oracle.data(), finalData.data(), finalData.size()) == 0 &&
                          oracle.packets == finalPackets,
                      describe(entry, budget, oracle) + ": sliced run ends like the uninterrupted one");
         }
+        return scheduled;
     }
 }
 
@@ -325,7 +351,87 @@ void register_ps2_vu1_program_tests()
             if (require)
                 t.IsTrue(!entries.empty(), "PS2_VU_PROGRAM_FIXTURES names the compiled programs");
             for (const auto &entry : entries)
-                checkEntry(t, entry, require);
+                checkEntry(t, entry, require, 0u);
+        });
+
+        tc.Run("scheduled routines match the interpreter on authored programs", [](TestCase &t)
+        {
+            std::string error;
+            const auto entries = loadEntries(error);
+            size_t scheduled = 0u;
+            for (const auto &entry : entries)
+                scheduled += checkEntry(t, entry, false, kSticky) ? 1u : 0u;
+            if (std::getenv("PS2_VU_REQUIRE_PROGRAMS") && ps2_vu_program::kScheduledSupported)
+                t.IsTrue(scheduled * 4u >= entries.size(), "enough of the programs have a scheduled routine");
+        });
+
+        tc.Run("VU0 runs the routines that need nothing only VU1 has", [](TestCase &t)
+        {
+            std::string error;
+            size_t shared = 0u, scheduled = 0u;
+            for (const auto &entry : loadEntries(error))
+            {
+                Side side(Unit::VU0);
+                if (!side.initialize(entry.code, true) || !side.routine(entry.pc))
+                    continue;
+                ++shared;
+                checkEntry(t, entry, true, 0u, Unit::VU0);
+                scheduled += checkEntry(t, entry, true, kSticky, Unit::VU0) ? 1u : 0u;
+            }
+            if (std::getenv("PS2_VU_REQUIRE_PROGRAMS"))
+                t.IsTrue(shared >= 8u && (scheduled >= 4u || !ps2_vu_program::kScheduledSupported),
+                         "enough of the programs run on VU0");
+        });
+
+        tc.Run("new microcode does not run the routines of the old", [](TestCase &t)
+        {
+            std::string error;
+            const auto entries = loadEntries(error);
+            const std::vector<uint8_t> data = initialData();
+            for (const Unit unit : {Unit::VU1, Unit::VU0})
+            {
+                Side native(unit), oracle(unit);
+                const std::vector<uint8_t> nothing(PS2_VU1_CODE_SIZE, 0u);
+                t.IsTrue(native.initialize(nothing, true) && oracle.initialize(nothing, false), "memory initializes");
+                std::vector<const ProgramEntry *> compiled;
+                for (const auto &entry : entries)
+                    if (entry.pc == 0u && ps2_vu_program::find(entry.code.data(), native.codeSize, 0u, 0u))
+                        compiled.push_back(&entry);
+                for (const ProgramEntry *entry : compiled)
+                {
+                    for (Side *side : {&native, &oracle})
+                    {
+                        side->upload(entry->code);
+                        // A reset would forget the routines anyway.
+                        VU1State state = initialState();
+                        state.cycles = side->cycles();
+                        side->vu.state() = state;
+                        std::memcpy(side->data(), data.data(), side->dataSize);
+                        side->start(0u, kWideBudget);
+                    }
+                    if (!matches(t, native, oracle, describe(*entry, kWideBudget, oracle) + ": after another program"))
+                        return;
+                }
+            }
+        });
+
+        tc.Run("a routine is only used for the memory it was found in", [](TestCase &t)
+        {
+            // Two memories may well be at the same code generation.
+            constexpr uint64_t kGeneration = ~0ull;
+            const std::vector<uint8_t> other(PS2_VU1_CODE_SIZE, 0u);
+            std::string error;
+            const auto entries = loadEntries(error);
+            for (const auto &entry : entries)
+            {
+                const auto has = [&entry](const std::vector<uint8_t> &code)
+                {
+                    return ps2_vu_program::find(code.data(), static_cast<uint32_t>(code.size()), entry.pc,
+                                                kGeneration) != nullptr;
+                };
+                if (has(entry.code))
+                    t.IsTrue(!has(other) && has(entry.code), "found in its own code and nowhere else");
+            }
         });
 
         tc.Run("a recording notes where register jumps land", [](TestCase &t)
@@ -353,10 +459,13 @@ void register_ps2_vu1_program_tests()
                 std::filesystem::temp_directory_path() / "ps2x-vu-jump-recording";
             std::filesystem::remove_all(directory);
             ps2_vu_program::setProfileDirectory(directory.string());
-            Side side;
-            t.IsTrue(side.initialize(code, true), "memory initializes");
-            side.reset(initialState(), data);
-            side.start(0u, kWideBudget);
+            for (const Unit unit : {Unit::VU1, Unit::VU0})
+            {
+                Side side(unit);
+                t.IsTrue(side.initialize(code, true), "memory initializes");
+                side.reset(initialState(), data);
+                side.start(0u, kWideBudget);
+            }
             ps2_vu_program::setProfileDirectory({});
 
             std::ifstream entries(directory / "entries.txt");
@@ -367,6 +476,10 @@ void register_ps2_vu1_program_tests()
                 recorded = recorded || pc == "200";
             t.IsTrue(recorded, "the jump target 0x200 is saved as an entry");
             entries.close(); // Windows will not delete a file that is still open
+            size_t images = 0u;
+            for (const auto &file : std::filesystem::directory_iterator(directory))
+                images += file.path().extension() == ".code" && file.file_size() == PS2_VU1_CODE_SIZE ? 1u : 0u;
+            t.Equals(images, static_cast<size_t>(2u), "VU0's code is saved as the start of a VU1 image");
             std::filesystem::remove_all(directory);
         });
     });

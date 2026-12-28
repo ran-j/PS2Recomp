@@ -74,6 +74,53 @@ PS2_VU_FORCE_INLINE float normalizeResult(float value, uint32_t &laneFlags)
     return value;
 }
 
+// GCC and Clang fuse acc + fs * ft by themselves wherever the host can.
+#if defined(__aarch64__) || defined(__FMA__)
+inline constexpr bool kFusedProductSum = true;
+#else
+inline constexpr bool kFusedProductSum = false;
+#endif
+
+// Elsewhere the product is a result of its own, rounded and in range, as in PCSX2.
+PS2_VU_FORCE_INLINE float separateProduct(float left, float right)
+{
+    uint32_t laneFlags = 0u;
+    return normalizeResult(left * right, laneFlags);
+}
+
+PS2_VU_FORCE_INLINE float multiplyAdd(float acc, float left, float right)
+{
+    if constexpr (kFusedProductSum)
+        return acc + left * right;
+    else
+        return acc + separateProduct(left, right);
+}
+
+PS2_VU_FORCE_INLINE float multiplySubtract(float acc, float left, float right)
+{
+    if constexpr (kFusedProductSum)
+        return acc - left * right;
+    else
+        return acc - separateProduct(left, right);
+}
+
+// The same sums before rounding, which decide the flags.
+PS2_VU_FORCE_INLINE long double multiplyAdd(long double acc, long double left, long double right)
+{
+    if constexpr (kFusedProductSum)
+        return acc + left * right;
+    else
+        return acc + separateProduct(static_cast<float>(left), static_cast<float>(right));
+}
+
+PS2_VU_FORCE_INLINE long double multiplySubtract(long double acc, long double left, long double right)
+{
+    if constexpr (kFusedProductSum)
+        return acc - left * right;
+    else
+        return acc - separateProduct(static_cast<float>(left), static_cast<float>(right));
+}
+
 PS2_VU_FORCE_INLINE uint8_t normalizeFmacExactResult(float &value, long double exactResult)
 {
     const bool negative = std::signbit(exactResult);
@@ -139,9 +186,9 @@ PS2_VU_FORCE_INLINE bool calculateFmacExactResult(uint32_t instr, const Inputs &
         else if (op <= 0x07u)
             result = vs(component) - vt(op & 3u);
         else if (op <= 0x0Bu)
-            result = acc(component) + vs(component) * vt(op & 3u);
+            result = multiplyAdd(acc(component), vs(component), vt(op & 3u));
         else if (op <= 0x0Fu)
-            result = acc(component) - vs(component) * vt(op & 3u);
+            result = multiplySubtract(acc(component), vs(component), vt(op & 3u));
         else if (op >= 0x18u && op <= 0x1Bu)
             result = vs(component) * vt(op & 3u);
         else
@@ -158,31 +205,31 @@ PS2_VU_FORCE_INLINE bool calculateFmacExactResult(uint32_t instr, const Inputs &
                 result = vs(component) + q;
                 break;
             case 0x21u:
-                result = acc(component) + vs(component) * q;
+                result = multiplyAdd(acc(component), vs(component), q);
                 break;
             case 0x22u:
                 result = vs(component) + i;
                 break;
             case 0x23u:
-                result = acc(component) + vs(component) * i;
+                result = multiplyAdd(acc(component), vs(component), i);
                 break;
             case 0x24u:
                 result = vs(component) - q;
                 break;
             case 0x25u:
-                result = acc(component) - vs(component) * q;
+                result = multiplySubtract(acc(component), vs(component), q);
                 break;
             case 0x26u:
                 result = vs(component) - i;
                 break;
             case 0x27u:
-                result = acc(component) - vs(component) * i;
+                result = multiplySubtract(acc(component), vs(component), i);
                 break;
             case 0x28u:
                 result = vs(component) + vt(component);
                 break;
             case 0x29u:
-                result = acc(component) + vs(component) * vt(component);
+                result = multiplyAdd(acc(component), vs(component), vt(component));
                 break;
             case 0x2Au:
                 result = vs(component) * vt(component);
@@ -191,7 +238,7 @@ PS2_VU_FORCE_INLINE bool calculateFmacExactResult(uint32_t instr, const Inputs &
                 result = vs(component) - vt(component);
                 break;
             case 0x2Du:
-                result = acc(component) - vs(component) * vt(component);
+                result = multiplySubtract(acc(component), vs(component), vt(component));
                 break;
             case 0x2Eu:
             {
@@ -199,7 +246,7 @@ PS2_VU_FORCE_INLINE bool calculateFmacExactResult(uint32_t instr, const Inputs &
                 static constexpr uint8_t right[4] = {2u, 0u, 1u, 3u};
                 result = component == 3u
                              ? 0.0L
-                             : acc(component) - vs(left[component]) * vt(right[component]);
+                             : multiplySubtract(acc(component), vs(left[component]), vt(right[component]));
                 break;
             }
             default:
@@ -214,9 +261,9 @@ PS2_VU_FORCE_INLINE bool calculateFmacExactResult(uint32_t instr, const Inputs &
     else if (special <= 0x07u)
         result = vs(component) - vt(special & 3u);
     else if (special <= 0x0Bu)
-        result = acc(component) + vs(component) * vt(special & 3u);
+        result = multiplyAdd(acc(component), vs(component), vt(special & 3u));
     else if (special <= 0x0Fu)
-        result = acc(component) - vs(component) * vt(special & 3u);
+        result = multiplySubtract(acc(component), vs(component), vt(special & 3u));
     else if (special >= 0x18u && special <= 0x1Bu)
         result = vs(component) * vt(special & 3u);
     else
@@ -233,31 +280,31 @@ PS2_VU_FORCE_INLINE bool calculateFmacExactResult(uint32_t instr, const Inputs &
             result = vs(component) + q;
             break;
         case 0x21u:
-            result = acc(component) + vs(component) * q;
+            result = multiplyAdd(acc(component), vs(component), q);
             break;
         case 0x22u:
             result = vs(component) + i;
             break;
         case 0x23u:
-            result = acc(component) + vs(component) * i;
+            result = multiplyAdd(acc(component), vs(component), i);
             break;
         case 0x24u:
             result = vs(component) - q;
             break;
         case 0x25u:
-            result = acc(component) - vs(component) * q;
+            result = multiplySubtract(acc(component), vs(component), q);
             break;
         case 0x26u:
             result = vs(component) - i;
             break;
         case 0x27u:
-            result = acc(component) - vs(component) * i;
+            result = multiplySubtract(acc(component), vs(component), i);
             break;
         case 0x28u:
             result = vs(component) + vt(component);
             break;
         case 0x29u:
-            result = acc(component) + vs(component) * vt(component);
+            result = multiplyAdd(acc(component), vs(component), vt(component));
             break;
         case 0x2Au:
             result = vs(component) * vt(component);
@@ -266,7 +313,7 @@ PS2_VU_FORCE_INLINE bool calculateFmacExactResult(uint32_t instr, const Inputs &
             result = vs(component) - vt(component);
             break;
         case 0x2Du:
-            result = acc(component) - vs(component) * vt(component);
+            result = multiplySubtract(acc(component), vs(component), vt(component));
             break;
         case 0x2Eu:
         {
@@ -543,7 +590,7 @@ PS2_VU_FORCE_INLINE void computeUpper(uint32_t instr, const Inputs &in, Sink &si
     {
         float bc = vt(op & 3);
         for (int c = 0; c < 4; c++)
-            result[c] = acc(c) + vs(c) * bc;
+            result[c] = multiplyAdd(acc(c), vs(c), bc);
         publishFmac(result, dest);
         sink.vf(fd, dest, result);
         return;
@@ -555,7 +602,7 @@ PS2_VU_FORCE_INLINE void computeUpper(uint32_t instr, const Inputs &in, Sink &si
     {
         float bc = vt(op & 3);
         for (int c = 0; c < 4; c++)
-            result[c] = acc(c) - vs(c) * bc;
+            result[c] = multiplySubtract(acc(c), vs(c), bc);
         publishFmac(result, dest);
         sink.vf(fd, dest, result);
         return;
@@ -624,7 +671,7 @@ PS2_VU_FORCE_INLINE void computeUpper(uint32_t instr, const Inputs &in, Sink &si
         return;
     case 0x21: // MADDq
         for (int c = 0; c < 4; c++)
-            result[c] = acc(c) + vs(c) * q();
+            result[c] = multiplyAdd(acc(c), vs(c), q());
         publishFmac(result, dest);
         sink.vf(fd, dest, result);
         return;
@@ -636,7 +683,7 @@ PS2_VU_FORCE_INLINE void computeUpper(uint32_t instr, const Inputs &in, Sink &si
         return;
     case 0x23: // MADDi
         for (int c = 0; c < 4; c++)
-            result[c] = acc(c) + vs(c) * i();
+            result[c] = multiplyAdd(acc(c), vs(c), i());
         publishFmac(result, dest);
         sink.vf(fd, dest, result);
         return;
@@ -648,7 +695,7 @@ PS2_VU_FORCE_INLINE void computeUpper(uint32_t instr, const Inputs &in, Sink &si
         return;
     case 0x25: // MSUBq
         for (int c = 0; c < 4; c++)
-            result[c] = acc(c) - vs(c) * q();
+            result[c] = multiplySubtract(acc(c), vs(c), q());
         publishFmac(result, dest);
         sink.vf(fd, dest, result);
         return;
@@ -660,7 +707,7 @@ PS2_VU_FORCE_INLINE void computeUpper(uint32_t instr, const Inputs &in, Sink &si
         return;
     case 0x27: // MSUBi
         for (int c = 0; c < 4; c++)
-            result[c] = acc(c) - vs(c) * i();
+            result[c] = multiplySubtract(acc(c), vs(c), i());
         publishFmac(result, dest);
         sink.vf(fd, dest, result);
         return;
@@ -672,7 +719,7 @@ PS2_VU_FORCE_INLINE void computeUpper(uint32_t instr, const Inputs &in, Sink &si
         return;
     case 0x29: // MADD
         for (int c = 0; c < 4; c++)
-            result[c] = acc(c) + vs(c) * vt(c);
+            result[c] = multiplyAdd(acc(c), vs(c), vt(c));
         publishFmac(result, dest);
         sink.vf(fd, dest, result);
         return;
@@ -695,14 +742,14 @@ PS2_VU_FORCE_INLINE void computeUpper(uint32_t instr, const Inputs &in, Sink &si
         return;
     case 0x2D: // MSUB
         for (int c = 0; c < 4; c++)
-            result[c] = acc(c) - vs(c) * vt(c);
+            result[c] = multiplySubtract(acc(c), vs(c), vt(c));
         publishFmac(result, dest);
         sink.vf(fd, dest, result);
         return;
     case 0x2E: // OPMSUB
-        result[0] = acc(0) - vs(1) * vt(2);
-        result[1] = acc(1) - vs(2) * vt(0);
-        result[2] = acc(2) - vs(0) * vt(1);
+        result[0] = multiplySubtract(acc(0), vs(1), vt(2));
+        result[1] = multiplySubtract(acc(1), vs(2), vt(0));
+        result[2] = multiplySubtract(acc(2), vs(0), vt(1));
         result[3] = 0.0f;
         publishFmac(result, dest);
         sink.vf(fd, dest, result);
@@ -757,7 +804,7 @@ PS2_VU_FORCE_INLINE void computeUpper(uint32_t instr, const Inputs &in, Sink &si
         {
             float bc = vt(specialOp & 3);
             for (int c = 0; c < 4; c++)
-                result[c] = acc(c) + vs(c) * bc;
+                result[c] = multiplyAdd(acc(c), vs(c), bc);
             publishFmac(result, dest);
             sink.acc(dest, result);
             return;
@@ -769,7 +816,7 @@ PS2_VU_FORCE_INLINE void computeUpper(uint32_t instr, const Inputs &in, Sink &si
         {
             float bc = vt(specialOp & 3);
             for (int c = 0; c < 4; c++)
-                result[c] = acc(c) - vs(c) * bc;
+                result[c] = multiplySubtract(acc(c), vs(c), bc);
             publishFmac(result, dest);
             sink.acc(dest, result);
             return;
@@ -916,7 +963,7 @@ PS2_VU_FORCE_INLINE void computeUpper(uint32_t instr, const Inputs &in, Sink &si
             return;
         case 0x21: // MADDAq
             for (int c = 0; c < 4; c++)
-                result[c] = acc(c) + vs(c) * q();
+                result[c] = multiplyAdd(acc(c), vs(c), q());
             publishFmac(result, dest);
             sink.acc(dest, result);
             return;
@@ -928,7 +975,7 @@ PS2_VU_FORCE_INLINE void computeUpper(uint32_t instr, const Inputs &in, Sink &si
             return;
         case 0x23: // MADDAi
             for (int c = 0; c < 4; c++)
-                result[c] = acc(c) + vs(c) * i();
+                result[c] = multiplyAdd(acc(c), vs(c), i());
             publishFmac(result, dest);
             sink.acc(dest, result);
             return;
@@ -940,7 +987,7 @@ PS2_VU_FORCE_INLINE void computeUpper(uint32_t instr, const Inputs &in, Sink &si
             return;
         case 0x25: // MSUBAq
             for (int c = 0; c < 4; c++)
-                result[c] = acc(c) - vs(c) * q();
+                result[c] = multiplySubtract(acc(c), vs(c), q());
             publishFmac(result, dest);
             sink.acc(dest, result);
             return;
@@ -952,7 +999,7 @@ PS2_VU_FORCE_INLINE void computeUpper(uint32_t instr, const Inputs &in, Sink &si
             return;
         case 0x27: // MSUBAi
             for (int c = 0; c < 4; c++)
-                result[c] = acc(c) - vs(c) * i();
+                result[c] = multiplySubtract(acc(c), vs(c), i());
             publishFmac(result, dest);
             sink.acc(dest, result);
             return;
@@ -964,7 +1011,7 @@ PS2_VU_FORCE_INLINE void computeUpper(uint32_t instr, const Inputs &in, Sink &si
             return;
         case 0x29: // MADDA
             for (int c = 0; c < 4; c++)
-                result[c] = acc(c) + vs(c) * vt(c);
+                result[c] = multiplyAdd(acc(c), vs(c), vt(c));
             publishFmac(result, dest);
             sink.acc(dest, result);
             return;
@@ -982,7 +1029,7 @@ PS2_VU_FORCE_INLINE void computeUpper(uint32_t instr, const Inputs &in, Sink &si
             return;
         case 0x2D: // MSUBA
             for (int c = 0; c < 4; c++)
-                result[c] = acc(c) - vs(c) * vt(c);
+                result[c] = multiplySubtract(acc(c), vs(c), vt(c));
             publishFmac(result, dest);
             sink.acc(dest, result);
             return;

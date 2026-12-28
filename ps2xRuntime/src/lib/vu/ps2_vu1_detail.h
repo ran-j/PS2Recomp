@@ -5,10 +5,13 @@
 
 #if defined(_MSC_VER)
 #define PS2_VU_FORCE_INLINE __forceinline
+#define PS2_VU_NOINLINE __declspec(noinline)
 #elif defined(__GNUC__) || defined(__clang__)
 #define PS2_VU_FORCE_INLINE inline __attribute__((always_inline))
+#define PS2_VU_NOINLINE __attribute__((noinline))
 #else
 #define PS2_VU_FORCE_INLINE inline
+#define PS2_VU_NOINLINE
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)

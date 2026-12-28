@@ -126,6 +126,42 @@ class CompileVuProgramsTests(unittest.TestCase):
                 self.assertEqual(blocks, [2])
                 self.assertIn("return p.leave(0x0010u);", text)
 
+    def test_vu0_can_run_what_needs_nothing_only_vu1_has(self):
+        nop = (vu.LOWER_NOP, vu.UPPER_NOP)
+        end = [(vu.LOWER_NOP, vu.UPPER_NOP | vu.E_BIT), nop]
+
+        def either_unit(pairs, at=0):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                profile(root, [nop] * at + pairs, [at])
+                result, output = compile_profile(root)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                flags = re.findall(rf"^\{{0x{at * 8:04X}u, .*?, (true|false), ", output.read_text(), re.M)
+                self.assertEqual(len(flags), 1)
+                return flags[0] == "true"
+
+        def lower(word):
+            return word, vu.UPPER_NOP
+
+        store = vu.memory(0x01, 0xF, 0, 1, 0)
+        self.assertTrue(either_unit([lower(vu.lower_special(0x38, 1, 2)), lower(vu.lower_special(0x3B)),
+                                     lower(vu.flag_immediate(0x16, 3, 1)), lower(vu.flag_register(0x1A, 2, 3)),
+                                     lower(vu.branch(0x29, 0, 2, -5)), nop, *end]))
+        # An immediate can look like a store, and memory nothing was written to like a load.
+        self.assertTrue(either_unit([(store, vu.UPPER_NOP | vu.I_BIT), *end[:1], (0, 0)]))
+        for word in (vu.memory(0x00, 0xF, 1, 0, 0), store, vu.memory(0x04, 0x8, 2, 0, 0), vu.memory(0x05, 0x8, 2, 0, 0),
+                     *(vu.lower_special(op, 2, 1, 0xF) for op in (0x34, 0x35, 0x36, 0x37, 0x3E, 0x3F)),
+                     vu.lower_special(0x64, 0, 1, 0xF), vu.lower_special(0x70, 1, 0, 0xE), vu.lower_special(0x7B),
+                     vu.lower_special(0x6C, 2)):
+            self.assertFalse(either_unit([lower(word), *end]), f"{word:#010x}")
+        self.assertFalse(either_unit([lower(vu.branch(0x24, 0, 2)), nop]))
+        self.assertFalse(either_unit([lower(vu.branch(0x25, 1, 2)), nop]))
+        # VU0's code ends after 512 pairs, where its PC wraps around.
+        self.assertTrue(either_unit(end, at=509))
+        self.assertFalse(either_unit(end, at=510))
+        self.assertTrue(either_unit([lower(vu.branch(0x21, 1, 0, 500)), nop]))
+        self.assertFalse(either_unit([lower(vu.branch(0x21, 1, 0, 600)), nop]))
+
     def test_entries_must_be_pair_aligned_and_inside_code_memory(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

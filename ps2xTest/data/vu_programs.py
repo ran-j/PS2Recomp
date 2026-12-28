@@ -12,9 +12,10 @@ every entry both compiled and interpreted and compares the two.
 A few programs are written out to reach particular paths: blocks split for
 length, an E bit on a branch, a program the compiler hands back part-way. The
 rest come from a seeded generator that mixes the instructions the compiler
-accepts inside counted loops, forward branches, calls and register jumps.
-They rely on what the test sets up: VI registers start at zero, data memory
-holds floats, and qword 0x3F0 holds a GIF packet for XGKICK.
+accepts inside counted loops, forward branches, calls and register jumps; half
+of them keep to what vu_static_schedule.py can settle, and a few to what VU0
+has too. They rely on what the test sets up: VI registers start at zero, data
+memory holds floats, and qword 0x3F0 holds a GIF packet for XGKICK.
 """
 
 import random
@@ -24,6 +25,7 @@ from pathlib import Path
 
 CODE_SIZE = 16384
 PAIRS = CODE_SIZE // 8
+VU0_PAIRS = 4096 // 8
 LOWER_NOP = 0x8000033C
 UPPER_NOP = 0x000002FF
 E_BIT = 1 << 30
@@ -129,8 +131,21 @@ class Subroutine:
 
 
 class Generator:
-    def __init__(self, seed):
+    """Random programs; timed ones only have what vu_static_schedule.py can settle,
+    and vu0 ones neither memory accesses, register jumps, the EFU nor XGKICK."""
+
+    def __init__(self, seed, timed=False, vu0=False):
         self.random = random.Random(seed)
+        self.timed = timed
+        self.weights = {"nop": 14, "integer": 14, "load": 7, "store": 5, "stream": 5, "integer memory": 4,
+                        "move": 5, "transfer": 4, "fdiv": 4, "waitq": 1, "efu": 4, "waitp": 1, "mfp": 2,
+                        "status": 3, "mac": 3, "clip": 3, "xtop": 1, "kick": 1}
+        if timed:
+            self.weights.update(status=0, mac=0)
+        if vu0:
+            self.weights.update(dict.fromkeys(
+                ("load", "store", "stream", "integer memory", "efu", "waitp", "mfp", "kick"), 0))
+        self.most_subroutines = 0 if vu0 else 2
 
     def vf(self):
         return self.random.randrange(32)
@@ -179,10 +194,7 @@ class Generator:
 
     def any_lower(self):
         r = self.random
-        kind = r.choices(
-            ("nop", "integer", "load", "store", "stream", "integer memory", "move", "transfer",
-             "fdiv", "waitq", "efu", "waitp", "mfp", "status", "mac", "clip", "xtop", "kick"),
-            (14, 14, 7, 5, 5, 4, 5, 4, 4, 1, 4, 1, 2, 3, 3, 3, 1, 1))[0]
+        kind = r.choices(tuple(self.weights), tuple(self.weights.values()))[0]
         dest = self.dest()
         if kind == "integer":
             target = r.choice(SCRATCH)
@@ -241,7 +253,7 @@ class Generator:
             op = r.choice((0x14, 0x15, 0x16, 0x17))  # FSEQ, FSSET, FSAND, FSOR
             return flag_immediate(op, r.choice(SCRATCH) if op != 0x15 else 0, r.randrange(4096)), None
         if kind == "mac":
-            return flag_register(r.choice((0x18, 0x1A, 0x1B)), r.choice(SCRATCH), self.vi()), None
+            return self.mac_read(), None
         if kind == "clip":
             if r.random() < 0.25:
                 return flag_register(0x1C, r.choice(SCRATCH)), None  # FCGET
@@ -251,6 +263,9 @@ class Generator:
         if kind == "kick":
             return lower_special(0x6C, KICK), None
         return LOWER_NOP, None
+
+    def mac_read(self):
+        return flag_register(self.random.choice((0x18, 0x1A, 0x1B)), self.random.choice(SCRATCH), self.vi())
 
     def pair(self, program):
         word, writes = self.upper()
@@ -269,6 +284,11 @@ class Generator:
                 self.outer_product(program)
             else:
                 self.pair(program)
+        if self.timed and self.random.random() < 0.2:
+            # Far enough in that everything issued before this run has landed.
+            for _ in range(4):
+                self.pair(program)
+            program.add(self.mac_read(), self.upper()[0])
 
     def body(self, program, items, depth, subroutines=()):
         for _ in range(items):
@@ -327,7 +347,7 @@ class Generator:
 
     def program(self, entry):
         program = self.start(entry)
-        subroutines = [Subroutine() for _ in range(self.random.randint(0, 2))]
+        subroutines = [Subroutine() for _ in range(self.random.randint(0, self.most_subroutines))]
         self.body(program, self.random.randint(12, 40), 0, subroutines)
         self.end(program)
         for subroutine in subroutines:
@@ -380,6 +400,17 @@ def handed_back(generator):
     return program
 
 
+def for_vu0(count):
+    """Programs that VU0 can run too, every other one timed."""
+    programs, seed = [], 200
+    while len(programs) < count:
+        program = Generator(seed, timed=len(programs) % 2 == 1, vu0=True).program(0)
+        if program.next < VU0_PAIRS:
+            programs.append(program)
+        seed += 1
+    return programs
+
+
 def image(programs):
     words = [(LOWER_NOP, UPPER_NOP)] * PAIRS
     for program in programs:
@@ -406,10 +437,12 @@ def main():
               [branch_with_e_bit(Generator(2), True), handed_back(Generator(3))],
               [branch_with_e_bit(Generator(4), False)]]
     # Two generated programs per image, at entries the layout leaves free.
-    for seed in range(100, 124, 2):
-        first = Generator(seed).program(0)
-        second = Generator(seed + 1).program(first.next + 16)
+    for seed in range(100, 148, 2):
+        timed = seed >= 124
+        first = Generator(seed, timed).program(0)
+        second = Generator(seed + 1, timed).program(first.next + 16)
         images.append([first, second])
+    images += [[program] for program in for_vu0(8)]
     lines = []
     for programs in images:
         code = image(programs)

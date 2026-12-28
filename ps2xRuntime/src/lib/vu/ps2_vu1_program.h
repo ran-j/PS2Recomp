@@ -3,7 +3,8 @@
 
 // VU1 programs compiled whole, MSCAL entry to E bit: pairs issue in order under
 // the interpreter's stall rules, results land at issue, and whatever is still
-// in flight on return goes back into the interpreter's pipelines.
+// in flight on return goes back into the interpreter's pipelines. VU0 runs the
+// ones that leave memory and everything only VU1 has alone.
 
 #include "ps2_vu1_exec.inl"
 
@@ -44,11 +45,15 @@ namespace ps2_vu_program
 {
 using Unit = VU1Interpreter::Unit;
 class Run;
+struct ScheduledRun;
 
 // A routine is the code reachable from one entry without following calls or
 // register jumps. It returns the PC to continue at; the driver finds the
 // routine for that PC or hands the rest back to the interpreter.
 using Routine = uint32_t (*)(Run &, uint64_t budgetEnd);
+
+// The same with its timing settled in advance, see ps2_vu1_scheduled.h.
+using ScheduledRoutine = uint32_t (*)(ScheduledRun &, uint32_t entry);
 
 struct Entry
 {
@@ -56,17 +61,43 @@ struct Entry
     uint32_t footprintPairs;
     const uint16_t *footprint; // pair indices the routine was built from
     const uint64_t *words;     // their instruction words, in the same order
+    bool eitherUnit;           // VU0 can run it too
     Routine run;
+    ScheduledRoutine scheduled;       // null where there is none
+    const uint8_t *scheduledEntries;  // where to enter it, by pipeline state
+    uint32_t scheduledMargin;         // cycles it can take between looking at the clock
+};
+inline constexpr uint32_t kNoScheduledEntry = 0xFFu;
+
+// Something still in flight when a scheduled routine returns. A pipeline state
+// is a list of these; the generated table has every state a routine can leave.
+struct InFlight
+{
+    enum Kind : uint8_t
+    {
+        Vf,
+        Vi,
+        Clip,
+        Mac, // FMAC flags, oldest first, starting with the ones already in force
+        Q,
+        P,
+        Efu,
+        Backup // the VI register a conditional branch would still read the old value of
+    };
+    Kind kind;
+    uint8_t what; // the register, or how many bits a CLIP result shifts in
+    uint8_t lanes;
+    uint8_t cycles; // until it lands
 };
 
 // Programs are entered only when the budget clearly outlasts them, so a
 // cycle budget does not end one part-way in ordinary use.
 inline constexpr uint64_t kMinimumBudget = 4096u;
 
-Routine find(const uint8_t *code, uint32_t codeSize, uint32_t pc, uint64_t generation);
+const Entry *find(const uint8_t *code, uint32_t codeSize, uint32_t pc, uint64_t generation);
 
 // find() remembers its answers by code address and generation, which a new
-// interpreter or memory can repeat; a VU1 reset starts the answers over.
+// interpreter or memory can repeat; either, or a VU1 reset, starts them over.
 void forgetRoutines();
 
 // With PS2_VU_PROGRAM_PROFILE set, save the microcode image and entry of a
@@ -80,6 +111,15 @@ void setProfileDirectory(std::string directory);
 // delay slot issued, false when the interpreter has to continue.
 bool run(VU1Interpreter &vu, const uint8_t *code, uint32_t codeSize, uint64_t budgetEnd, Routine first);
 
+// False in a build without the vector instructions scheduled routines need.
+extern const bool kScheduledSupported;
+
+// Whether a drained VU1 can start here with runScheduled(), which then does
+// what run() does.
+bool canSchedule(const VU1Interpreter &vu, const uint8_t *code, uint64_t budgetEnd, const Entry &entry);
+bool runScheduled(VU1Interpreter &vu, const uint8_t *code, uint32_t codeSize, uint64_t budgetEnd, const Entry &first);
+
+// The VU1 state other code works on beyond VU1State.
 struct Access
 {
     using Decoded = VU1Interpreter::DecodedInstructionPair;
@@ -96,34 +136,55 @@ struct Access
     }
 
     static VU1State &state(VU1Interpreter &vu) { return vu.m_state; }
+    static const VU1State &state(const VU1Interpreter &vu) { return vu.m_state; }
     static uint64_t cycle(const VU1Interpreter &vu) { return vu.m_cycle; }
     static void setCycle(VU1Interpreter &vu, uint64_t cycle) { vu.m_cycle = cycle; }
     static uint8_t *data(VU1Interpreter &vu) { return vu.m_activeVuData; }
+    static PS2Memory *memory(VU1Interpreter &vu) { return vu.m_activeMemory; }
     static bool xgkickActive(const VU1Interpreter &vu) { return vu.m_xgkick.active; }
     static void startXgkick(VU1Interpreter &vu, uint32_t address) { vu.startXgkick(address); }
     static void progressXgkick(VU1Interpreter &vu) { vu.progressXgkick(); }
+    // An XGKICK issued earlier, as far along as it would be now.
+    static void resumeXgkick(VU1Interpreter &vu, uint32_t address, uint64_t issue, uint64_t now)
+    {
+        vu.m_cycle = issue;
+        vu.startXgkick(address);
+        while (vu.m_cycle < now)
+        {
+            ++vu.m_cycle;
+            vu.progressXgkick();
+        }
+    }
     static ScalarEntry &fdiv(VU1Interpreter &vu) { return vu.m_fdiv; }
     static std::array<ScalarEntry, 2> &efu(VU1Interpreter &vu) { return vu.m_efu; }
     static uint64_t efuResourceReady(const VU1Interpreter &vu) { return vu.m_efuResourceReady; }
+    static void setEfuResourceReady(VU1Interpreter &vu, uint64_t ready) { vu.m_efuResourceReady = ready; }
     static void queueQ(VU1Interpreter &vu, float value, uint32_t latency, uint32_t statusDi)
     {
         vu.queueQ(value, latency, statusDi);
     }
     static void queueP(VU1Interpreter &vu, float value, uint32_t latency) { vu.queueP(value, latency); }
+    static const uint8_t *code(const VU1Interpreter &vu)
+    {
+        return vu.m_unit == Unit::VU1 ? vu.m_activeMemory->getVU1Code() : vu.m_activeMemory->getVU0Code();
+    }
     static uint64_t codeGeneration(const VU1Interpreter &vu)
     {
-        return vu.m_activeMemory ? vu.m_activeMemory->getVU1CodeGeneration() : 0u;
+        if (!vu.m_activeMemory)
+            return 0u;
+        return vu.m_unit == Unit::VU1 ? vu.m_activeMemory->getVU1CodeGeneration()
+                                      : vu.m_activeMemory->getVU0CodeGeneration();
     }
     static uint32_t workingClip(const VU1Interpreter &vu) { return vu.m_workingClip; }
 
     // Nothing issued earlier can still change state or stall a pair.
     static bool drained(const VU1Interpreter &vu)
     {
-        return vu.m_unit == Unit::VU1 && vu.m_useCompiledExecution && !vu.pipelinesPending() &&
+        return vu.m_useCompiledExecution && !vu.pipelinesPending() &&
                !vu.m_state.branchPending && !vu.m_state.ebit && !vu.m_state.haltAfterDelaySlot &&
                !vu.m_stopRequested && !vu.m_pendingHaltD && !vu.m_pendingHaltT &&
                !vu.m_state.dBitEnabled && !vu.m_state.tBitEnabled && vu.m_activeVuData &&
-               vu.m_activeVuDataSize == 16384u && vu.m_activeMemory;
+               (vu.m_unit == Unit::VU0 || vu.m_activeVuDataSize == PS2_VU1_DATA_SIZE) && vu.m_activeMemory;
     }
 
     static int32_t branchBackup(const VU1Interpreter &vu, uint32_t &reg)
@@ -138,6 +199,7 @@ struct Access
                           uint32_t sticky, uint32_t clip, uint8_t writes);
     static void finish(VU1Interpreter &vu, uint64_t cycle, uint32_t workingClip, uint8_t backupReg,
                        int32_t backupValue, uint64_t pairs);
+    static void countScheduled(VU1Interpreter &vu, uint64_t pairs) { vu.m_scheduledPairsExecuted += pairs; }
 };
 
 inline constexpr uint8_t lane(uint32_t component) { return static_cast<uint8_t>(8u >> component); }
@@ -310,6 +372,92 @@ constexpr uint32_t spreadStatus(uint32_t status)
     return (status & 1u) | ((status & 2u) << 3u) | ((status & 4u) << 6u) | ((status & 8u) << 9u);
 }
 
+// An EFU instruction, named by its special opcode, on normalised operands.
+// component is the lane the scalar ones take.
+inline float efuValue(uint32_t special, float x, float y, float z, float w, float component)
+{
+    const auto reciprocal = [](float value) { return value != 0.0f ? 1.0f / value : value; };
+    switch (special)
+    {
+    case 0x70u: // ESADD
+        return x * x + y * y + z * z;
+    case 0x71u: // ERSADD
+        return reciprocal(x * x + y * y + z * z);
+    case 0x72u: // ELENG
+        return std::sqrt(x * x + y * y + z * z);
+    case 0x73u: // ERLENG
+        return reciprocal(std::sqrt(x * x + y * y + z * z));
+    case 0x74u: // EATANxy
+        return x != 0.0f ? ps2_vu_detail::vuEatan(y / x) : 0.0f;
+    case 0x75u: // EATANxz
+        return x != 0.0f ? ps2_vu_detail::vuEatan(z / x) : 0.0f;
+    case 0x76u: // ESUM
+        // Summed from 0.0f like the interpreter, which matters when every lane is -0.
+        return 0.0f + x + y + z + w;
+    case 0x78u: // ESQRT
+        return component >= 0.0f ? std::sqrt(component) : component;
+    case 0x79u: // ERSQRT
+        return component >= 0.0f ? reciprocal(std::sqrt(component)) : component;
+    case 0x7Au: // ERCPR
+        return reciprocal(component);
+    case 0x7Cu: // ESIN
+        return ps2_vu_detail::vuEsin(component);
+    case 0x7Du: // EATAN
+        return ps2_vu_detail::vuEatan(component);
+    case 0x7Eu: // EEXP
+        return ps2_vu_detail::vuEexp(component);
+    default:
+        return 0.0f;
+    }
+}
+
+// Cycles until P has the result; zero if this is no EFU instruction.
+constexpr uint32_t efuLatency(uint32_t special)
+{
+    constexpr uint8_t latencies[] = {11u, 18u, 18u, 24u, 54u, 54u, 12u, 0u, 12u, 18u, 12u, 0u, 29u, 54u, 44u, 0u};
+    return special >= 0x70u && special <= 0x7Fu ? latencies[special - 0x70u] : 0u;
+}
+
+constexpr bool upperReadsI(uint32_t upper)
+{
+    const uint32_t code = upperCode(upper);
+    // MAXi and MINIi share their codes with ABS and CLIP.
+    const bool selects = (upper & 0x3Fu) < 0x3Cu && (code == 0x1Du || code == 0x1Fu);
+    return selects || code == 0x1Eu || code == 0x22u || code == 0x23u || code == 0x26u || code == 0x27u;
+}
+
+// How an FMAC instruction computes, for the vector fast paths. OPMULA and OPMSUB
+// take the cross-product lanes fs.yzx and ft.zxy. Their w result is a constant
+// zero, which only the exact path handles.
+struct FmacForm
+{
+    bool add = false, subtract = false, multiply = false, productSum = false, cross = false;
+    int broadcast = -1; // the component of ft every lane uses
+};
+
+constexpr FmacForm fmacForm(uint32_t upper)
+{
+    const uint32_t code = upperCode(upper);
+    const bool accumulates = (upper & 0x3Fu) >= 0x3Cu;
+    FmacForm form;
+    form.cross = code == 0x2Eu && (upper & (1u << 21u)) == 0u;
+    form.add = code <= 3u || code == 0x20u || code == 0x22u || code == 0x28u;
+    form.multiply = (code >= 0x18u && code <= 0x1Cu) || code == 0x1Eu || code == 0x2Au || (form.cross && accumulates);
+    form.productSum = (code >= 8u && code <= 0xFu) || code == 0x21u || code == 0x23u || code == 0x25u || code == 0x27u ||
+                      code == 0x29u || code == 0x2Du || (form.cross && !accumulates);
+    form.subtract = (code >= 4u && code <= 7u) || (code >= 0xCu && code <= 0xFu) || (code >= 0x24u && code <= 0x27u) ||
+                    code == 0x2Cu || code == 0x2Du || form.cross;
+    if (code <= 0xFu || (code >= 0x18u && code <= 0x1Bu))
+        form.broadcast = static_cast<int>(code & 3u);
+    return form;
+}
+
+constexpr bool fmacFast(uint32_t upper)
+{
+    const FmacForm form = fmacForm(upper);
+    return form.add || form.subtract || form.multiply || form.productSum;
+}
+
 #if PS2_VU_PROGRAM_NEON
 namespace fast
 {
@@ -344,6 +492,96 @@ PS2_VU_FORCE_INLINE float32x4_t flushDenormals(float32x4_t value)
     const uint32x4_t tiny = vcaltq_f32(value, vdupq_n_f32(std::numeric_limits<float>::min()));
     return vreinterpretq_f32_u32(vbicq_u32(vreinterpretq_u32_f32(value), vshrq_n_u32(tiny, 1)));
 }
+
+// computeUpper's vector cases with the same range checks, but with the flags
+// built straight into the MAC layout. ft is Q or I in every lane for the
+// instructions that use those. False if a result needs the exact path.
+template <uint32_t Upper>
+PS2_VU_FORCE_INLINE bool fmac(float32x4_t fs, float32x4_t ft, float32x4_t acc, float32x4_t &result, uint32_t &mac,
+                              uint32_t &conditions)
+{
+    constexpr FmacForm form = fmacForm(Upper);
+    constexpr uint8_t dest = static_cast<uint8_t>((Upper >> 21u) & 15u);
+    if constexpr (!fmacFast(Upper))
+        return false;
+    else
+    {
+        const uint32x4_t magnitudeMask = vdupq_n_u32(0x7FFFFFFFu);
+        float32x4_t left = flushDenormals(fs);
+        float32x4_t right = ft;
+        if constexpr (form.broadcast >= 0)
+            right = vdupq_laneq_f32(ft, form.broadcast);
+        right = flushDenormals(right);
+        if constexpr (form.cross)
+        {
+            // fs.yzxw and ft.zxyw; GCC only has __builtin_shufflevector from 12 on.
+            left = vcopyq_laneq_f32(vcopyq_laneq_f32(vextq_f32(left, left, 1), 2, left, 0), 3, left, 3);
+            right = vcopyq_laneq_f32(vcopyq_laneq_f32(vextq_f32(right, right, 3), 0, right, 2), 3, right, 3);
+        }
+        const uint32x4_t leftBits = vreinterpretq_u32_f32(left);
+        const uint32x4_t rightBits = vreinterpretq_u32_f32(right);
+
+        if constexpr (!form.productSum)
+        {
+            if constexpr (form.add)
+                result = vaddq_f32(left, right);
+            else if constexpr (form.multiply)
+                result = vmulq_f32(left, right);
+            else
+                result = vsubq_f32(left, right);
+            const uint32x4_t bits = vreinterpretq_u32_f32(result);
+            const uint32x4_t magnitude = vandq_u32(bits, magnitudeMask);
+            const uint32x4_t leftZero = vceqzq_u32(vandq_u32(leftBits, magnitudeMask));
+            const uint32x4_t rightZero = vceqzq_u32(vandq_u32(rightBits, magnitudeMask));
+            uint32x4_t exactZero;
+            if constexpr (form.multiply)
+                exactZero = vorrq_u32(leftZero, rightZero);
+            else
+            {
+                const uint32x4_t opposing = form.add ? veorq_u32(rightBits, vdupq_n_u32(0x80000000u)) : rightBits;
+                exactZero = vorrq_u32(vandq_u32(leftZero, rightZero), vceqq_u32(leftBits, opposing));
+            }
+            const uint32x4_t zero = vceqzq_u32(magnitude);
+            const uint32x4_t normal = vandq_u32(vcgtq_u32(magnitude, vdupq_n_u32(0x00800000u)),
+                                                vcltq_u32(magnitude, vdupq_n_u32(0x7F7FFFFFu)));
+            // Boundary results keep the exact checks: tiny results rounded to
+            // zero or MIN_NORMAL, and overflow to FLT_MAX.
+            const uint32x4_t safe = vorrq_u32(normal, vandq_u32(zero, exactZero));
+            if (vminvq_u32(vorrq_u32(safe, inactive<dest>())) == 0u)
+                return false;
+            mac = layout<dest>(zero, negative(bits), vdupq_n_u32(0u));
+            conditions = 0u;
+        }
+        else
+        {
+            // Only FMAC results reach ACC, and those are already in range.
+            result = form.subtract ? vfmsq_f32(acc, left, right) : vfmaq_f32(acc, left, right);
+            const uint32x4_t bits = vreinterpretq_u32_f32(result);
+            const uint32x4_t exponentMask = vdupq_n_u32(0xFFu);
+            const uint32x4_t resultExponent = vandq_u32(vshrq_n_u32(bits, 23), exponentMask);
+            const uint32x4_t leftExponent = vandq_u32(vshrq_n_u32(leftBits, 23), exponentMask);
+            const uint32x4_t rightExponent = vandq_u32(vshrq_n_u32(rightBits, 23), exponentMask);
+            const uint32x4_t productBound = vaddq_u32(leftExponent, rightExponent);
+            const uint32x4_t zeroProduct = vorrq_u32(vceqzq_u32(leftExponent), vceqzq_u32(rightExponent));
+            const uint32x4_t productSafe = vandq_u32(vcleq_u32(productBound, vdupq_n_u32(379u)),
+                                                     vcleq_u32(productBound, vaddq_u32(resultExponent, vdupq_n_u32(146u))));
+            const uint32x4_t resultSafe = vandq_u32(vcgeq_u32(resultExponent, vdupq_n_u32(2u)),
+                                                    vcleq_u32(resultExponent, vdupq_n_u32(253u)));
+            const uint32x4_t zero = vceqzq_u32(vandq_u32(bits, magnitudeMask));
+            const uint32x4_t safe = vorrq_u32(vandq_u32(resultSafe, vorrq_u32(zeroProduct, productSafe)),
+                                              vandq_u32(zero, zeroProduct));
+            if (vminvq_u32(vorrq_u32(safe, inactive<dest>())) == 0u)
+                return false;
+            // The accepted exponent bound excludes product overflow. A tiny
+            // product is exact zero only when one multiplicand is zero.
+            const uint32x4_t product = vreinterpretq_u32_f32(vabsq_f32(vmulq_f32(left, right)));
+            const uint32x4_t tiny = vcltq_u32(product, vdupq_n_u32(0x00800000u));
+            conditions = layout<dest>(tiny, negative(veorq_u32(leftBits, rightBits)), vbicq_u32(tiny, zeroProduct));
+            mac = layout<dest>(zero, negative(bits), vdupq_n_u32(0u));
+        }
+        return true;
+    }
+}
 }
 #elif PS2_VU_PROGRAM_SSE
 namespace fast
@@ -374,8 +612,8 @@ PS2_VU_FORCE_INLINE __m128 flushDenormals(__m128 value)
     return _mm_andnot_ps(_mm_and_ps(tiny, magnitude), value);
 }
 
-// Rounds like the interpreter's acc + fs * ft, which GCC and Clang fuse by
-// default wherever FMA is available. AArch64 only gets here in tests.
+// The interpreter's multiplyAdd and multiplySubtract, for products the range
+// checks accept. AArch64 only gets here in tests.
 template <bool Subtract>
 PS2_VU_FORCE_INLINE __m128 productSum(__m128 acc, __m128 left, __m128 right)
 {
@@ -384,9 +622,98 @@ PS2_VU_FORCE_INLINE __m128 productSum(__m128 acc, __m128 left, __m128 right)
 #elif defined(__FMA__)
     return Subtract ? _mm_fnmadd_ps(left, right, acc) : _mm_fmadd_ps(left, right, acc);
 #else
-    const __m128 product = _mm_mul_ps(left, right);
+    const __m128 product = flushDenormals(_mm_mul_ps(left, right));
     return Subtract ? _mm_sub_ps(acc, product) : _mm_add_ps(acc, product);
 #endif
+}
+
+// The NEON version's steps. Every integer compare here is on values below
+// 2^31, which SSE2's signed compares handle.
+template <uint32_t Upper>
+PS2_VU_FORCE_INLINE bool fmac(__m128 fs, __m128 ft, __m128 acc, __m128 &result, uint32_t &mac, uint32_t &conditions)
+{
+    constexpr FmacForm form = fmacForm(Upper);
+    constexpr uint8_t dest = static_cast<uint8_t>((Upper >> 21u) & 15u);
+    if constexpr (!fmacFast(Upper))
+        return false;
+    else
+    {
+        const __m128i magnitudeMask = _mm_set1_epi32(0x7FFFFFFF);
+        const __m128i none = _mm_setzero_si128();
+        __m128 left = flushDenormals(fs);
+        __m128 right = ft;
+        if constexpr (form.broadcast >= 0)
+        {
+            constexpr int lanes = _MM_SHUFFLE(form.broadcast, form.broadcast, form.broadcast, form.broadcast);
+            right = _mm_shuffle_ps(ft, ft, lanes);
+        }
+        right = flushDenormals(right);
+        if constexpr (form.cross)
+        {
+            left = _mm_shuffle_ps(left, left, _MM_SHUFFLE(3, 0, 2, 1));
+            right = _mm_shuffle_ps(right, right, _MM_SHUFFLE(3, 1, 0, 2));
+        }
+        const __m128i leftBits = _mm_castps_si128(left);
+        const __m128i rightBits = _mm_castps_si128(right);
+
+        if constexpr (!form.productSum)
+        {
+            if constexpr (form.add)
+                result = _mm_add_ps(left, right);
+            else if constexpr (form.multiply)
+                result = _mm_mul_ps(left, right);
+            else
+                result = _mm_sub_ps(left, right);
+            const __m128i magnitude = _mm_and_si128(_mm_castps_si128(result), magnitudeMask);
+            const __m128i leftZero = _mm_cmpeq_epi32(_mm_and_si128(leftBits, magnitudeMask), none);
+            const __m128i rightZero = _mm_cmpeq_epi32(_mm_and_si128(rightBits, magnitudeMask), none);
+            __m128i exactZero;
+            if constexpr (form.multiply)
+                exactZero = _mm_or_si128(leftZero, rightZero);
+            else
+            {
+                const __m128i opposing =
+                    form.add ? _mm_xor_si128(rightBits, _mm_set1_epi32(std::numeric_limits<int32_t>::min())) : rightBits;
+                exactZero = _mm_or_si128(_mm_and_si128(leftZero, rightZero), _mm_cmpeq_epi32(leftBits, opposing));
+            }
+            const __m128i zero = _mm_cmpeq_epi32(magnitude, none);
+            const __m128i normal = _mm_and_si128(_mm_cmpgt_epi32(magnitude, _mm_set1_epi32(0x00800000)),
+                                                 _mm_cmplt_epi32(magnitude, _mm_set1_epi32(0x7F7FFFFF)));
+            const __m128i safe = _mm_or_si128(normal, _mm_and_si128(zero, exactZero));
+            if ((mask(safe) & kLanes<dest>) != kLanes<dest>)
+                return false;
+            mac = layout<dest>(mask(zero), _mm_movemask_ps(result), 0);
+            conditions = 0u;
+        }
+        else
+        {
+            result = productSum<form.subtract>(acc, left, right);
+            const __m128i bits = _mm_castps_si128(result);
+            const __m128i exponentMask = _mm_set1_epi32(0xFF);
+            const __m128i resultExponent = _mm_and_si128(_mm_srli_epi32(bits, 23), exponentMask);
+            const __m128i leftExponent = _mm_and_si128(_mm_srli_epi32(leftBits, 23), exponentMask);
+            const __m128i rightExponent = _mm_and_si128(_mm_srli_epi32(rightBits, 23), exponentMask);
+            const __m128i productBound = _mm_add_epi32(leftExponent, rightExponent);
+            const __m128i zeroProduct =
+                _mm_or_si128(_mm_cmpeq_epi32(leftExponent, none), _mm_cmpeq_epi32(rightExponent, none));
+            // A nonzero product that may be infinite, or round by too much next to the result.
+            const __m128i risky = _mm_andnot_si128(
+                zeroProduct, _mm_or_si128(_mm_cmpgt_epi32(productBound, _mm_set1_epi32(379)),
+                                          _mm_cmpgt_epi32(productBound, _mm_add_epi32(resultExponent, _mm_set1_epi32(146)))));
+            const __m128i resultSafe = _mm_and_si128(_mm_cmpgt_epi32(resultExponent, _mm_set1_epi32(1)),
+                                                     _mm_cmplt_epi32(resultExponent, _mm_set1_epi32(254)));
+            const __m128i zero = _mm_cmpeq_epi32(_mm_and_si128(bits, magnitudeMask), none);
+            const __m128i safe = _mm_or_si128(_mm_andnot_si128(risky, resultSafe), _mm_and_si128(zero, zeroProduct));
+            if ((mask(safe) & kLanes<dest>) != kLanes<dest>)
+                return false;
+            const __m128i product = _mm_and_si128(_mm_castps_si128(_mm_mul_ps(left, right)), magnitudeMask);
+            const __m128i tiny = _mm_cmplt_epi32(product, _mm_set1_epi32(0x00800000));
+            conditions = layout<dest>(mask(tiny), _mm_movemask_ps(_mm_xor_ps(left, right)),
+                                      mask(_mm_andnot_si128(zeroProduct, tiny)));
+            mac = layout<dest>(mask(zero), _mm_movemask_ps(result), 0);
+        }
+        return true;
+    }
 }
 }
 #endif
@@ -1011,215 +1338,40 @@ PS2_VU_FORCE_INLINE uint32_t Frame::plainUpper(float *value)
 #endif
 
 #if PS2_VU_PROGRAM_NEON || PS2_VU_PROGRAM_SSE
-// computeUpper's vector cases with the same range checks, but with the flags
-// built straight into the MAC layout. Results the checks do not clear take
-// the exact path.
+// Results fast::fmac's range checks do not clear take the exact path.
 template <uint32_t Upper>
 PS2_VU_FORCE_INLINE bool Frame::fastUpper(float *value)
 {
-    constexpr uint32_t code = upperCode(Upper);
     constexpr uint8_t dest = static_cast<uint8_t>((Upper >> 21u) & 15u);
     constexpr uint8_t fs = static_cast<uint8_t>((Upper >> 11u) & 31u);
     constexpr uint8_t ft = static_cast<uint8_t>((Upper >> 16u) & 31u);
-    // OPMULA and OPMSUB take the cross-product lanes fs.yzx and ft.zxy. Their w
-    // result is a constant zero, which the exact path handles.
-    constexpr bool cross = code == 0x2Eu && (dest & 1u) == 0u;
-    constexpr bool accumulate = (Upper & 0x3Fu) >= 0x3Cu;
-    constexpr bool simpleAdd = code <= 3u || code == 0x20u || code == 0x22u || code == 0x28u;
-    constexpr bool simpleSub = (code >= 4u && code <= 7u) || code == 0x24u || code == 0x26u || code == 0x2Cu;
-    constexpr bool simpleMul = (code >= 0x18u && code <= 0x1Cu) || code == 0x1Eu || code == 0x2Au || (cross && accumulate);
-    constexpr bool productSum = (code >= 8u && code <= 0xFu) || code == 0x21u || code == 0x23u ||
-                                code == 0x25u || code == 0x27u || code == 0x29u || code == 0x2Du || (cross && !accumulate);
-    constexpr bool subtract = (code >= 0xCu && code <= 0xFu) || code == 0x25u || code == 0x27u || code == 0x2Du || cross;
-    if constexpr (!simpleAdd && !simpleSub && !simpleMul && !productSum)
+    if constexpr (!fmacFast(Upper))
         return false;
+    else
+    {
+        const float *const source = m_state.vf[ft];
+        uint32_t mac, conditions;
 #if PS2_VU_PROGRAM_NEON
-    else
-    {
-        using fast::flushDenormals;
-        const uint32x4_t magnitudeMask = vdupq_n_u32(0x7FFFFFFFu);
-        float32x4_t left = flushDenormals(vld1q_f32(m_state.vf[fs]));
-        float32x4_t right;
-        if constexpr (code <= 0xFu || (code >= 0x18u && code <= 0x1Bu))
-            right = vld1q_dup_f32(&m_state.vf[ft][code & 3u]);
-        else if constexpr (code == 0x1Cu || code == 0x20u || code == 0x21u || code == 0x24u || code == 0x25u)
-            right = vdupq_n_f32(m_state.q);
-        else if constexpr (code == 0x1Eu || code == 0x22u || code == 0x23u || code == 0x26u || code == 0x27u)
-            right = vdupq_n_f32(m_state.i);
-        else
-            right = vld1q_f32(m_state.vf[ft]);
-        right = flushDenormals(right);
-        if constexpr (cross)
-        {
-            // fs.yzxw and ft.zxyw; GCC only has __builtin_shufflevector from 12 on.
-            left = vcopyq_laneq_f32(vcopyq_laneq_f32(vextq_f32(left, left, 1), 2, left, 0), 3, left, 3);
-            right = vcopyq_laneq_f32(vcopyq_laneq_f32(vextq_f32(right, right, 3), 0, right, 2), 3, right, 3);
-        }
-        const uint32x4_t leftBits = vreinterpretq_u32_f32(left);
-        const uint32x4_t rightBits = vreinterpretq_u32_f32(right);
-
-        if constexpr (!productSum)
-        {
-            float32x4_t result;
-            if constexpr (simpleAdd)
-                result = vaddq_f32(left, right);
-            else if constexpr (simpleSub)
-                result = vsubq_f32(left, right);
-            else
-                result = vmulq_f32(left, right);
-            const uint32x4_t bits = vreinterpretq_u32_f32(result);
-            const uint32x4_t magnitude = vandq_u32(bits, magnitudeMask);
-            const uint32x4_t leftZero = vceqzq_u32(vandq_u32(leftBits, magnitudeMask));
-            const uint32x4_t rightZero = vceqzq_u32(vandq_u32(rightBits, magnitudeMask));
-            uint32x4_t exactZero;
-            if constexpr (simpleMul)
-                exactZero = vorrq_u32(leftZero, rightZero);
-            else
-            {
-                const uint32x4_t opposing = simpleAdd ? veorq_u32(rightBits, vdupq_n_u32(0x80000000u)) : rightBits;
-                exactZero = vorrq_u32(vandq_u32(leftZero, rightZero), vceqq_u32(leftBits, opposing));
-            }
-            const uint32x4_t zero = vceqzq_u32(magnitude);
-            const uint32x4_t normal = vandq_u32(vcgtq_u32(magnitude, vdupq_n_u32(0x00800000u)),
-                                                vcltq_u32(magnitude, vdupq_n_u32(0x7F7FFFFFu)));
-            // Boundary results keep the exact checks: tiny results rounded to
-            // zero or MIN_NORMAL, and overflow to FLT_MAX.
-            const uint32x4_t safe = vorrq_u32(normal, vandq_u32(zero, exactZero));
-            if (vminvq_u32(vorrq_u32(safe, fast::inactive<dest>())) == 0u)
-                return false;
-            vst1q_f32(value, result);
-            if constexpr (dest != 0u)
-                pushFlags(3u, fast::layout<dest>(zero, fast::negative(bits), vdupq_n_u32(0u)), 0u);
-            return true;
-        }
-        else
-        {
-            // Only FMAC results reach ACC, and those are already in range.
-            const float32x4_t acc = vld1q_f32(m_state.acc);
-            const float32x4_t result = subtract ? vfmsq_f32(acc, left, right) : vfmaq_f32(acc, left, right);
-            const uint32x4_t bits = vreinterpretq_u32_f32(result);
-            const uint32x4_t exponentMask = vdupq_n_u32(0xFFu);
-            const uint32x4_t resultExponent = vandq_u32(vshrq_n_u32(bits, 23), exponentMask);
-            const uint32x4_t leftExponent = vandq_u32(vshrq_n_u32(leftBits, 23), exponentMask);
-            const uint32x4_t rightExponent = vandq_u32(vshrq_n_u32(rightBits, 23), exponentMask);
-            const uint32x4_t productBound = vaddq_u32(leftExponent, rightExponent);
-            const uint32x4_t zeroProduct = vorrq_u32(vceqzq_u32(leftExponent), vceqzq_u32(rightExponent));
-            const uint32x4_t productSafe = vandq_u32(vcleq_u32(productBound, vdupq_n_u32(379u)),
-                                                     vcleq_u32(productBound, vaddq_u32(resultExponent, vdupq_n_u32(146u))));
-            const uint32x4_t resultSafe = vandq_u32(vcgeq_u32(resultExponent, vdupq_n_u32(2u)),
-                                                    vcleq_u32(resultExponent, vdupq_n_u32(253u)));
-            const uint32x4_t zero = vceqzq_u32(vandq_u32(bits, magnitudeMask));
-            const uint32x4_t safe = vorrq_u32(vandq_u32(resultSafe, vorrq_u32(zeroProduct, productSafe)),
-                                              vandq_u32(zero, zeroProduct));
-            if (vminvq_u32(vorrq_u32(safe, fast::inactive<dest>())) == 0u)
-                return false;
-            vst1q_f32(value, result);
-            if constexpr (dest != 0u)
-            {
-                // The accepted exponent bound excludes product overflow. A tiny
-                // product is exact zero only when one multiplicand is zero.
-                const uint32x4_t product = vreinterpretq_u32_f32(vabsq_f32(vmulq_f32(left, right)));
-                const uint32x4_t tiny = vcltq_u32(product, vdupq_n_u32(0x00800000u));
-                const uint32_t conditions = fast::layout<dest>(tiny, fast::negative(veorq_u32(leftBits, rightBits)),
-                                                               vbicq_u32(tiny, zeroProduct));
-                pushFlags(3u, fast::layout<dest>(zero, fast::negative(bits), vdupq_n_u32(0u)), conditions);
-            }
-            return true;
-        }
-    }
+        const float32x4_t right = upperReadsQ(Upper)   ? vdupq_n_f32(m_state.q)
+                                  : upperReadsI(Upper) ? vdupq_n_f32(m_state.i)
+                                                       : vld1q_f32(source);
+        float32x4_t result;
+        if (!fast::fmac<Upper>(vld1q_f32(m_state.vf[fs]), right, vld1q_f32(m_state.acc), result, mac, conditions))
+            return false;
+        vst1q_f32(value, result);
 #else
-    else
-    {
-        // The same steps. Every integer compare here is on values below 2^31,
-        // which SSE2's signed compares handle.
-        using fast::flushDenormals;
-        const __m128i magnitudeMask = _mm_set1_epi32(0x7FFFFFFF);
-        const __m128i none = _mm_setzero_si128();
-        __m128 left = flushDenormals(_mm_loadu_ps(m_state.vf[fs]));
-        __m128 right;
-        if constexpr (code <= 0xFu || (code >= 0x18u && code <= 0x1Bu))
-            right = _mm_set1_ps(m_state.vf[ft][code & 3u]);
-        else if constexpr (code == 0x1Cu || code == 0x20u || code == 0x21u || code == 0x24u || code == 0x25u)
-            right = _mm_set1_ps(m_state.q);
-        else if constexpr (code == 0x1Eu || code == 0x22u || code == 0x23u || code == 0x26u || code == 0x27u)
-            right = _mm_set1_ps(m_state.i);
-        else
-            right = _mm_loadu_ps(m_state.vf[ft]);
-        right = flushDenormals(right);
-        if constexpr (cross)
-        {
-            left = _mm_shuffle_ps(left, left, _MM_SHUFFLE(3, 0, 2, 1));
-            right = _mm_shuffle_ps(right, right, _MM_SHUFFLE(3, 1, 0, 2));
-        }
-        const __m128i leftBits = _mm_castps_si128(left);
-        const __m128i rightBits = _mm_castps_si128(right);
-
-        if constexpr (!productSum)
-        {
-            __m128 result;
-            if constexpr (simpleAdd)
-                result = _mm_add_ps(left, right);
-            else if constexpr (simpleSub)
-                result = _mm_sub_ps(left, right);
-            else
-                result = _mm_mul_ps(left, right);
-            const __m128i magnitude = _mm_and_si128(_mm_castps_si128(result), magnitudeMask);
-            const __m128i leftZero = _mm_cmpeq_epi32(_mm_and_si128(leftBits, magnitudeMask), none);
-            const __m128i rightZero = _mm_cmpeq_epi32(_mm_and_si128(rightBits, magnitudeMask), none);
-            __m128i exactZero;
-            if constexpr (simpleMul)
-                exactZero = _mm_or_si128(leftZero, rightZero);
-            else
-            {
-                const __m128i opposing =
-                    simpleAdd ? _mm_xor_si128(rightBits, _mm_set1_epi32(std::numeric_limits<int32_t>::min())) : rightBits;
-                exactZero = _mm_or_si128(_mm_and_si128(leftZero, rightZero), _mm_cmpeq_epi32(leftBits, opposing));
-            }
-            const __m128i zero = _mm_cmpeq_epi32(magnitude, none);
-            const __m128i normal = _mm_and_si128(_mm_cmpgt_epi32(magnitude, _mm_set1_epi32(0x00800000)),
-                                                 _mm_cmplt_epi32(magnitude, _mm_set1_epi32(0x7F7FFFFF)));
-            const __m128i safe = _mm_or_si128(normal, _mm_and_si128(zero, exactZero));
-            if ((fast::mask(safe) & fast::kLanes<dest>) != fast::kLanes<dest>)
-                return false;
-            _mm_storeu_ps(value, result);
-            if constexpr (dest != 0u)
-                pushFlags(3u, fast::layout<dest>(fast::mask(zero), _mm_movemask_ps(result), 0), 0u);
-            return true;
-        }
-        else
-        {
-            const __m128 result = fast::productSum<subtract>(_mm_loadu_ps(m_state.acc), left, right);
-            const __m128i bits = _mm_castps_si128(result);
-            const __m128i exponentMask = _mm_set1_epi32(0xFF);
-            const __m128i resultExponent = _mm_and_si128(_mm_srli_epi32(bits, 23), exponentMask);
-            const __m128i leftExponent = _mm_and_si128(_mm_srli_epi32(leftBits, 23), exponentMask);
-            const __m128i rightExponent = _mm_and_si128(_mm_srli_epi32(rightBits, 23), exponentMask);
-            const __m128i productBound = _mm_add_epi32(leftExponent, rightExponent);
-            const __m128i zeroProduct =
-                _mm_or_si128(_mm_cmpeq_epi32(leftExponent, none), _mm_cmpeq_epi32(rightExponent, none));
-            // A nonzero product that may be infinite, or round by too much next to the result.
-            const __m128i risky = _mm_andnot_si128(
-                zeroProduct, _mm_or_si128(_mm_cmpgt_epi32(productBound, _mm_set1_epi32(379)),
-                                          _mm_cmpgt_epi32(productBound, _mm_add_epi32(resultExponent, _mm_set1_epi32(146)))));
-            const __m128i resultSafe = _mm_and_si128(_mm_cmpgt_epi32(resultExponent, _mm_set1_epi32(1)),
-                                                     _mm_cmplt_epi32(resultExponent, _mm_set1_epi32(254)));
-            const __m128i zero = _mm_cmpeq_epi32(_mm_and_si128(bits, magnitudeMask), none);
-            const __m128i safe = _mm_or_si128(_mm_andnot_si128(risky, resultSafe), _mm_and_si128(zero, zeroProduct));
-            if ((fast::mask(safe) & fast::kLanes<dest>) != fast::kLanes<dest>)
-                return false;
-            _mm_storeu_ps(value, result);
-            if constexpr (dest != 0u)
-            {
-                const __m128i product = _mm_and_si128(_mm_castps_si128(_mm_mul_ps(left, right)), magnitudeMask);
-                const __m128i tiny = _mm_cmplt_epi32(product, _mm_set1_epi32(0x00800000));
-                const uint32_t conditions = fast::layout<dest>(fast::mask(tiny), _mm_movemask_ps(_mm_xor_ps(left, right)),
-                                                               fast::mask(_mm_andnot_si128(zeroProduct, tiny)));
-                pushFlags(3u, fast::layout<dest>(fast::mask(zero), _mm_movemask_ps(result), 0), conditions);
-            }
-            return true;
-        }
-    }
+        const __m128 right = upperReadsQ(Upper)   ? _mm_set1_ps(m_state.q)
+                             : upperReadsI(Upper) ? _mm_set1_ps(m_state.i)
+                                                  : _mm_loadu_ps(source);
+        __m128 result;
+        if (!fast::fmac<Upper>(_mm_loadu_ps(m_state.vf[fs]), right, _mm_loadu_ps(m_state.acc), result, mac, conditions))
+            return false;
+        _mm_storeu_ps(value, result);
 #endif
+        if constexpr (dest != 0u)
+            pushFlags(3u, mac, conditions);
+        return true;
+    }
 }
 #endif
 
@@ -1516,88 +1668,12 @@ PS2_VU_FORCE_INLINE void Frame::lower(float *vfResult, int32_t &viResult)
         }
         else if constexpr (special >= 0x70u && special <= 0x7Eu && special != 0x77u) // EFU; 0x77 is unassigned
         {
+            constexpr uint32_t latency = efuLatency(special);
+            static_assert(latency != 0u, "unsupported EFU instruction in a compiled VU program");
             const float *source = m_state.vf[vfS];
-            const float x = normalizeOperand(source[0]), y = normalizeOperand(source[1]);
-            const float z = normalizeOperand(source[2]);
-            const float component = normalizeOperand(source[(Lower >> 21u) & 3u]);
-            float result = 0.0f;
-            uint32_t latency = 0u;
-            if constexpr (special == 0x70u) // ESADD
-            {
-                result = x * x + y * y + z * z;
-                latency = 11u;
-            }
-            else if constexpr (special == 0x71u) // ERSADD
-            {
-                const float sum = x * x + y * y + z * z;
-                result = sum != 0.0f ? 1.0f / sum : sum;
-                latency = 18u;
-            }
-            else if constexpr (special == 0x72u) // ELENG
-            {
-                result = std::sqrt(x * x + y * y + z * z);
-                latency = 18u;
-            }
-            else if constexpr (special == 0x73u) // ERLENG
-            {
-                const float length = std::sqrt(x * x + y * y + z * z);
-                result = length != 0.0f ? 1.0f / length : length;
-                latency = 24u;
-            }
-            else if constexpr (special == 0x74u) // EATANxy
-            {
-                result = x != 0.0f ? ps2_vu_detail::vuEatan(y / x) : 0.0f;
-                latency = 54u;
-            }
-            else if constexpr (special == 0x75u) // EATANxz
-            {
-                result = x != 0.0f ? ps2_vu_detail::vuEatan(z / x) : 0.0f;
-                latency = 54u;
-            }
-            else if constexpr (special == 0x76u) // ESUM
-            {
-                // Summed from 0.0f like the interpreter, which matters when every lane is -0.
-                result = 0.0f + x + y + z + normalizeOperand(source[3]);
-                latency = 12u;
-            }
-            else if constexpr (special == 0x78u) // ESQRT
-            {
-                result = component >= 0.0f ? std::sqrt(component) : component;
-                latency = 12u;
-            }
-            else if constexpr (special == 0x79u) // ERSQRT
-            {
-                result = component;
-                if (result >= 0.0f)
-                {
-                    result = std::sqrt(result);
-                    if (result != 0.0f)
-                        result = 1.0f / result;
-                }
-                latency = 18u;
-            }
-            else if constexpr (special == 0x7Au) // ERCPR
-            {
-                result = component != 0.0f ? 1.0f / component : component;
-                latency = 12u;
-            }
-            else if constexpr (special == 0x7Cu) // ESIN
-            {
-                result = ps2_vu_detail::vuEsin(component);
-                latency = 29u;
-            }
-            else if constexpr (special == 0x7Du) // EATAN
-            {
-                result = ps2_vu_detail::vuEatan(component);
-                latency = 54u;
-            }
-            else if constexpr (special == 0x7Eu) // EEXP
-            {
-                result = ps2_vu_detail::vuEexp(component);
-                latency = 44u;
-            }
-            else
-                static_assert(special == 0x70u, "unsupported EFU instruction in a compiled VU program");
+            const float result =
+                efuValue(special, normalizeOperand(source[0]), normalizeOperand(source[1]), normalizeOperand(source[2]),
+                         normalizeOperand(source[3]), normalizeOperand(source[(Lower >> 21u) & 3u]));
             commitP();
             syncClock();
             Access::queueP(m_run.m_vu, result, latency);
