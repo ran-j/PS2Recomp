@@ -14,7 +14,10 @@ namespace
 #else
 constexpr InFlight kInFlight[] = {{InFlight::Vf, 0u, 0u, 0u}};
 constexpr uint16_t kInFlightFirst[] = {0u, 0u};
+constexpr bool kStatusRead = true;
 #endif
+
+bool g_statusRead = kStatusRead;
 
 // The host FPU's rounding and denormal controls.
 #if defined(__aarch64__)
@@ -316,11 +319,18 @@ PS2_VU_NOINLINE simd::Vec efuResult(uint32_t lower, simd::Vec source)
     return simd::splat(efu(lower, lanes));
 }
 
+bool setStatusFlagsRead(bool read)
+{
+    return std::exchange(g_statusRead, read);
+}
+
 bool canSchedule(const VU1Interpreter &vu, const uint8_t *code, uint64_t budgetEnd, const Entry &entry)
 {
-    // Without all four sticky FMAC bits a program's flags still have to be tracked.
+    // Without all four sticky FMAC bits a program's flags still have to be tracked,
+    // if a program reads them or it is VU0, whose status the EE can read as well.
     const VU1State &state = Access::state(vu);
-    if (!entry.scheduled || (state.status & 0x3C0u) != 0x3C0u || budgetEnd - Access::cycle(vu) < entry.scheduledMargin)
+    const bool track = (state.status & 0x3C0u) != 0x3C0u && (g_statusRead || !Access::isVu1(vu));
+    if (!entry.scheduled || track || budgetEnd - Access::cycle(vu) < entry.scheduledMargin)
         return false;
     // A branch in the first pair can depend on the last write of the program before.
     uint32_t reg = 0u, lower, upper;
@@ -370,5 +380,6 @@ namespace ps2_vu_program
 {
 bool canSchedule(const VU1Interpreter &, const uint8_t *, uint64_t, const Entry &) { return false; }
 bool runScheduled(VU1Interpreter &, const uint8_t *, uint32_t, uint64_t, const Entry &) { return false; }
+bool setStatusFlagsRead(bool) { return true; }
 }
 #endif

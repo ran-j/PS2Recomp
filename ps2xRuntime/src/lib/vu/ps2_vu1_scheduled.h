@@ -5,7 +5,8 @@
 // They hold registers in host registers, know every stall in advance, and run
 // with the host FPU rounding toward zero without denormals, which gives the
 // interpreter's results without checking their range. They do not track the
-// sticky status bits, so a program only starts one with all four FMAC bits set.
+// sticky status bits, so a program only starts one with all four FMAC bits set,
+// or where nothing can read them.
 
 #include "ps2_vu1_program.h"
 

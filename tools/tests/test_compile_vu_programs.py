@@ -241,6 +241,30 @@ class CompileVuProgramsTests(unittest.TestCase):
             self.assertEqual(len(blocks), 1024)
             self.assertEqual(text.count("static PS2_VU_CHUNK"), 16)
 
+    def test_the_tables_say_whether_any_program_reads_the_status_flags(self):
+        nop = (vu.LOWER_NOP, vu.UPPER_NOP)
+        end = [(vu.LOWER_NOP, vu.UPPER_NOP | vu.E_BIT), nop]
+
+        def status_read(pairs):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                profile(root, pairs, [0])
+                result, output = compile_profile(root)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                tables = output.with_name("vu_programs_states.inc").read_text()
+                return re.search(r"kStatusRead = (true|false);", tables)[1] == "true"
+
+        self.assertFalse(status_read(end))
+        for op in (0x14, 0x16, 0x17):  # FSEQ, FSAND and FSOR
+            read = vu.flag_immediate(op, 3, 1)
+            self.assertTrue(status_read([(read, vu.UPPER_NOP), *end]))
+            # The interpreter can get to code that no recorded entry leads to.
+            self.assertTrue(status_read([*end, (read, vu.UPPER_NOP)]))
+            # With the I bit the lower word is a number.
+            self.assertFalse(status_read([(read, vu.UPPER_NOP | vu.I_BIT), *end]))
+        # FSSET only writes them.
+        self.assertFalse(status_read([(vu.flag_immediate(0x15, 0, 0), vu.UPPER_NOP), *end]))
+
 
 if __name__ == "__main__":
     unittest.main()

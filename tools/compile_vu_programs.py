@@ -43,6 +43,8 @@ FDIV_SPECIAL = {0x38, 0x39, 0x3A, 0x3B}
 # What VU0 does in its own way or not at all: its memory is another one and
 # smaller, so a register jump wraps sooner, and it has no EFU and no XGKICK.
 VU1_ONLY = {"load", "store", "jump", "efu", "waitp", "mfp", "xgkick"}
+# FSEQ, FSAND and FSOR.
+STATUS_READS = {0x14, 0x16, 0x17}
 
 
 def upper_supported(upper):
@@ -512,6 +514,8 @@ def main():
     ordered = sorted(routines.items(), key=lambda item: (item[0][0], fnv(w for _, w in item[0][1])))
     names = [f"r_{fnv(w for _, w in key[1]):016x}_{i}" for i, (key, _) in enumerate(ordered)]
     scheduled, states = schedule_routines(routines_of, {key: name for (key, _), name in zip(ordered, names)})
+    # Whole images, as the interpreter can get to code no recorded entry leads to.
+    status_read = any(pair.op in STATUS_READS for pairs in images.values() for pair in pairs)
 
     registry = [header]
     externs = [header, "namespace ps2_vu_program::generated\n{\n"]
@@ -560,7 +564,8 @@ def main():
 
     output.write_text("".join(registry))
     output.with_name(output.stem + "_extern.inc").write_text("".join(externs))
-    output.with_name(output.stem + "_states.inc").write_text(header + states.write())
+    output.with_name(output.stem + "_states.inc").write_text(
+        header + states.write() + f"constexpr bool kStatusRead = {'true' if status_read else 'false'};\n")
     for index, shard in enumerate(shards):
         output.with_name(f"{output.stem}_{index}.cpp").write_text("".join(shard))
     for index, shard in enumerate(scheduled_shards):

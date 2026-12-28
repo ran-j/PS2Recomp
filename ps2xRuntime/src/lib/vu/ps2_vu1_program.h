@@ -115,9 +115,13 @@ bool run(VU1Interpreter &vu, const uint8_t *code, uint32_t codeSize, uint64_t bu
 extern const bool kScheduledSupported;
 
 // Whether a drained VU1 can start here with runScheduled(), which then does
-// what run() does.
+// what run() does, except that sticky FMAC bits nothing reads can stay unset.
 bool canSchedule(const VU1Interpreter &vu, const uint8_t *code, uint64_t budgetEnd, const Entry &entry);
 bool runScheduled(VU1Interpreter &vu, const uint8_t *code, uint32_t codeSize, uint64_t budgetEnd, const Entry &first);
+
+// Whether a program may read the status flags, by default whether one in the
+// recordings does. Returns what it was before.
+bool setStatusFlagsRead(bool read);
 
 // The VU1 state other code works on beyond VU1State.
 struct Access
@@ -135,6 +139,7 @@ struct Access
         return VU1Interpreter::decodeInstructionWords(lower, upper, Unit::VU1);
     }
 
+    static bool isVu1(const VU1Interpreter &vu) { return vu.m_unit == Unit::VU1; }
     static VU1State &state(VU1Interpreter &vu) { return vu.m_state; }
     static const VU1State &state(const VU1Interpreter &vu) { return vu.m_state; }
     static uint64_t cycle(const VU1Interpreter &vu) { return vu.m_cycle; }

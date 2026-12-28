@@ -130,6 +130,8 @@ namespace
         std::vector<std::vector<uint8_t>> packets;
         const bool vu1;
         const uint32_t codeSize, dataSize;
+        // Whether the sticky FMAC bits may be missing.
+        bool withoutSticky = false;
 
         explicit Side(Unit unit = Unit::VU1)
             : vu(unit), vu1(unit == Unit::VU1), codeSize(vu1 ? PS2_VU1_CODE_SIZE : PS2_VU0_CODE_SIZE),
@@ -185,7 +187,11 @@ namespace
 
     bool same(Side &native, Side &oracle)
     {
-        return std::memcmp(&native.vu.state(), &oracle.vu.state(), sizeof(VU1State)) == 0 &&
+        VU1State state;
+        std::memcpy(&state, &native.vu.state(), sizeof(state));
+        if (native.withoutSticky)
+            state.status |= oracle.vu.state().status & kSticky;
+        return std::memcmp(&state, &oracle.vu.state(), sizeof(VU1State)) == 0 &&
                std::memcmp(native.data(), oracle.data(), native.dataSize) == 0 && native.packets == oracle.packets;
     }
 
@@ -265,10 +271,13 @@ namespace
         return false;
     }
 
-    // Returns whether the entry has a scheduled routine.
-    bool checkEntry(TestCase &t, const ProgramEntry &entry, bool require, uint32_t status, Unit unit = Unit::VU1)
+    // Returns whether the entry has a scheduled routine. With unread, it runs
+    // that without the sticky bits as well.
+    bool checkEntry(TestCase &t, const ProgramEntry &entry, bool require, uint32_t status, Unit unit = Unit::VU1,
+                    bool unread = false)
     {
         Side native(unit), oracle(unit);
+        native.withoutSticky = unread;
         if (!native.initialize(entry.code, true) || !oracle.initialize(entry.code, false))
         {
             t.Fail("VU1 fixtures should initialize");
@@ -287,7 +296,7 @@ namespace
         oracle.start(entry.pc, kWideBudget);
         native.start(entry.pc, kWideBudget);
         const uint64_t end = oracle.cycles();
-        t.Equals(native.vu.scheduledPairsExecuted() != 0u, scheduled && status == kSticky,
+        t.Equals(native.vu.scheduledPairsExecuted() != 0u, scheduled && (status == kSticky || unread),
                  describe(entry, kWideBudget, oracle) + ": ran scheduled exactly when it can");
         if (!check(t, end < kWideBudget, describe(entry, kWideBudget, oracle) + ": the program ends") ||
             !matches(t, native, oracle, describe(entry, kWideBudget, oracle) + ": uninterrupted run"))
@@ -381,6 +390,39 @@ void register_ps2_vu1_program_tests()
             if (std::getenv("PS2_VU_REQUIRE_PROGRAMS"))
                 t.IsTrue(shared >= 8u && (scheduled >= 4u || !ps2_vu_program::kScheduledSupported),
                          "enough of the programs run on VU0");
+        });
+
+        tc.Run("where no program reads the status flags, VU1 needs no sticky bits for scheduled routines", [](TestCase &t)
+        {
+            const auto readsStatus = [](const std::vector<uint8_t> &code)
+            {
+                for (size_t offset = 0u; offset < code.size(); offset += 8u)
+                {
+                    uint32_t lower, upper;
+                    std::memcpy(&lower, &code[offset], sizeof(lower));
+                    std::memcpy(&upper, &code[offset + 4u], sizeof(upper));
+                    const uint32_t op = lower >> 25u;
+                    if ((upper & 0x80000000u) == 0u && (op == 0x14u || op == 0x16u || op == 0x17u)) // FSEQ, FSAND, FSOR
+                        return true;
+                }
+                return false;
+            };
+            std::string error;
+            size_t scheduled = 0u;
+            const bool before = ps2_vu_program::setStatusFlagsRead(false);
+            for (const auto &entry : loadEntries(error))
+            {
+                if (readsStatus(entry.code))
+                    continue;
+                scheduled += checkEntry(t, entry, false, 0u, Unit::VU1, true) ? 1u : 0u;
+                // The EE can read VU0's, so there they still have to be right.
+                Side side(Unit::VU0);
+                if (side.initialize(entry.code, true) && side.routine(entry.pc))
+                    checkEntry(t, entry, true, 0u, Unit::VU0);
+            }
+            ps2_vu_program::setStatusFlagsRead(before);
+            if (std::getenv("PS2_VU_REQUIRE_PROGRAMS") && ps2_vu_program::kScheduledSupported)
+                t.IsTrue(before && scheduled >= 8u, "the programs read status flags, and enough of them do not");
         });
 
         tc.Run("new microcode does not run the routines of the old", [](TestCase &t)
