@@ -40,7 +40,7 @@ function(EnableFastReleaseMode TargetName)
                 /Gw # global data in COMDAT
                 /GF # string pooling
                 /Zc:inline # remove unreferenced inline
-                /fp:fast # fast math (graphics friendly)
+                /fp:precise # VU flags and FPU results need the sign of a zero, as elsewhere
                 /DNDEBUG
                 $<$<BOOL:${PS2X_ENABLE_AVX2}>:/arch:AVX2> # Advanced Vector Extensions 2
                 /GS- # Disable Buffer Security Check (faster)
