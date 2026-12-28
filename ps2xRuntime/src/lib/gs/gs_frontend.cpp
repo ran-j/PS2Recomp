@@ -970,6 +970,10 @@ bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     if (!validatePackedGifPacket(data, sizeBytes))
         return false;
 
+    // Not before: a refused packet comes back as an ordinary PATH3 transfer.
+    if (m_graphicsTap)
+        m_graphicsTap->path3Packet(data, sizeBytes);
+
     const bool processed = visitPackedGifPacket(data, sizeBytes, [&](const PackedGifPacketTag &tag)
                                                 {
         m_curQ = 1.0f;

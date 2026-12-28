@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <random>
 #include <string>
@@ -161,6 +162,7 @@ namespace
     {
         std::vector<std::string> calls;
         std::vector<std::shared_ptr<const DmaChain>> chains;
+        std::function<void()> onPath3;
 
         void vif1Chain(const std::shared_ptr<const DmaChain> &chain) override
         {
@@ -171,6 +173,8 @@ namespace
         void path3Packet(const uint8_t *, uint32_t sizeBytes) override
         {
             calls.push_back("path3 " + std::to_string(sizeBytes));
+            if (onPath3)
+                onPath3();
         }
         void gsRegister(uint8_t address, uint64_t) override
         {
@@ -1557,6 +1561,31 @@ void register_ps2_memory_tests()
             t.IsTrue(tap.calls == std::vector<std::string>{"chain", "gif 16", "chain done", "path3 16", "gif 16",
                                                            "register 63"},
                      "every call should come in order, ahead of the work it announces");
+
+            // A packed chain that writes a label goes around the arbiter.
+            constexpr uint32_t kPacked = 0x27000u;
+            std::vector<uint8_t> label;
+            appendU64(label, makeGifTag(1u, GIF_FMT_PACKED, 1u, true));
+            appendU64(label, 0x0Eull);
+            appendU64(label, 0xFFFFFFFF00000005ull);
+            appendU64(label, GS_REG_LABEL);
+            writeDmaTag(rdram, kPacked, makeDmaTag(2u, 7u, 0u));
+            std::memcpy(rdram + kPacked + 16u, label.data(), label.size());
+            tap.calls.clear();
+            tap.onPath3 = [&]
+            { tap.calls.push_back("label " + std::to_string(mem.gs().siglblid >> 32u)); };
+            t.IsTrue(mem.tryProcessNativeGifPackedChain(gs, kPacked, 0x105u), "the packed path should take it");
+            t.IsTrue(tap.calls == std::vector<std::string>{"path3 32", "label 0"},
+                     "a packed chain should be announced before it runs, too");
+            t.Equals(static_cast<uint32_t>(mem.gs().siglblid >> 32u), 5u, "and then run");
+
+            // An IMAGE tag is refused. The ordinary transfer it becomes announces itself.
+            tap.calls.clear();
+            label.clear();
+            appendU64(label, makeGifTag(1u, GIF_FMT_IMAGE, 1u, true));
+            std::memcpy(rdram + kPacked + 16u, label.data(), label.size());
+            t.IsFalse(mem.tryProcessNativeGifPackedChain(gs, kPacked, 0x105u), "the packed path should refuse it");
+            t.IsTrue(tap.calls.empty(), "a refused chain should not be announced here");
 
             t.Equals(tap.chains.size(), static_cast<size_t>(1u), "one chain was sent");
             const DmaChain &chain = *tap.chains[0];

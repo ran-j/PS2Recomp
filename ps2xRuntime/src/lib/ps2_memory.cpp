@@ -2245,11 +2245,9 @@ bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t c
     const uint8_t *payload = nullptr;
     if (!resolveContiguous(tadr + 16u, payloadBytes, payload))
         return false;
+    // Tells the graphics tap itself.
     if (!gs.processNativePackedGIFPacket(payload, payloadBytes))
         return false;
-    // Only now: a refused packet comes back as an ordinary PATH3 transfer.
-    if (m_graphicsTap)
-        m_graphicsTap->path3Packet(payload, payloadBytes);
 
     m_dmaStartCount.fetch_add(1, std::memory_order_relaxed);
     m_seenGifCopy = true;
