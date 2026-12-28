@@ -10,6 +10,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <random>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -307,6 +311,47 @@ void register_ps2_memory_tests()
 
             t.Equals(mem.advanceEeTimers(6u), 1u, "Timer0 compare should raise TIM0 after three BUSCLK ticks");
             t.Equals(mem.readIORegister(kTimer0Count), 0u, "ZRET should clear COUNT when it equals COMP");
+        });
+
+        tc.Run("EE timers count the same whether or not anybody looks at them", [](TestCase &t)
+        {
+            // Looking at one brings them all up to date, so `watched` moves at every step.
+            PS2Memory watched, alone;
+            t.IsTrue(watched.initialize() && alone.initialize(), "PS2Memory initialize should succeed");
+
+            std::mt19937 random(3u);
+            const auto one = [&](uint32_t in) { return random() % in == 0u; };
+            const auto edge = [&]() { return one(2u) ? random() % 40u : 0xFFFFu - random() % 40u; };
+            uint32_t interrupts = 0u;
+            bool same = true;
+            for (int step = 0; step < 300000 && same; ++step)
+            {
+                if (one(60u))
+                {
+                    const uint32_t base = 0x10000000u + random() % 4u * 0x800u;
+                    const uint32_t offset = random() % 3u * 0x10u;
+                    // Mostly counting, and with a fast clock.
+                    const uint32_t value = offset != 0x10u ? edge()
+                                                           : (random() & 0xF40u) | (one(4u) ? random() & 3u : 0u) |
+                                                                 (one(8u) ? 0u : 0x80u) | (one(3u) ? 0u : 0x300u);
+                    watched.writeIORegister(base + offset, value);
+                    alone.writeIORegister(base + offset, value);
+                }
+                const uint64_t cycles = one(200u) ? random() % 700000000u : random() % (one(20u) ? 200000u : 64u);
+                const uint32_t raised = watched.advanceEeTimers(cycles);
+                same = alone.advanceEeTimers(cycles) == raised;
+                interrupts += raised != 0u ? 1u : 0u;
+                const bool look = one(100u);
+                for (uint32_t reg = 0u; reg < 8u; ++reg)
+                {
+                    const uint32_t address = 0x10000000u + reg / 2u * 0x800u + reg % 2u * 0x10u;
+                    const uint32_t value = watched.readIORegister(address);
+                    same &= !look || alone.readIORegister(address) == value;
+                }
+                same &= alone.cyclesUntilNextEeTimerInterrupt() == watched.cyclesUntilNextEeTimerInterrupt();
+            }
+            t.IsTrue(same, "counts, flags and interrupts do not depend on it");
+            t.IsTrue(interrupts > 1000u, "with enough interrupts among them");
         });
 
         tc.Run("scratchpad alias accesses the same bytes as base", [](TestCase &t)
@@ -753,6 +798,46 @@ void register_ps2_memory_tests()
             }
         });
 
+        tc.Run("VIF UNPACK writes the same with and without its fast path", [](TestCase &t)
+        {
+            PS2Memory fast, general;
+            t.IsTrue(fast.initialize() && general.initialize(), "PS2Memory initialize should succeed");
+            std::vector<uint8_t> payload(256u * 16u);
+            for (size_t i = 0u; i < payload.size(); ++i)
+                payload[i] = static_cast<uint8_t>(i * 167u + (i >> 8u) * 13u);
+
+            const auto unpack = [&](PS2Memory &mem, uint8_t opcode, uint16_t cycle, uint8_t num, uint16_t imm)
+            {
+                std::memset(mem.getVU1Data(), 0xA5, PS2_VU1_DATA_SIZE);
+                mem.vif1_regs.tops = 0x155u;
+                mem.vif1_regs.mark = 0u;
+                const uint32_t vectorBytes = (((opcode >> 2) & 3u) + 1u) * (4u >> (opcode & 3u));
+                const uint32_t bytes = ((num != 0u ? num : 256u) * vectorBytes + 3u) & ~3u;
+                std::vector<uint8_t> packet;
+                appendU32(packet, makeVifCmd(0x01u, 0u, cycle)); // STCYCL
+                appendU32(packet, makeVifCmd(0x20u, 0u, 0u));    // STMASK: every field takes the data
+                appendU32(packet, 0u);
+                appendU32(packet, makeVifCmd(opcode, num, imm));
+                packet.insert(packet.end(), payload.begin(), payload.begin() + bytes);
+                appendU32(packet, makeVifCmd(0x07u, 0u, 0x1234u)); // MARK
+                mem.processVIF1Data(packet.data(), static_cast<uint32_t>(packet.size()));
+            };
+
+            uint32_t differing = 0u, lost = 0u;
+            for (const uint8_t format : {0x0, 0x1, 0x2, 0x4, 0x5, 0x6, 0x8, 0x9, 0xA, 0xC, 0xD, 0xE})
+                for (const uint16_t cycle : {0x0000, 0x0101, 0x0104, 0x0204, 0x0404}) // WL, CL
+                    for (const uint16_t imm : {0x0000, 0x4003, 0x8000, 0xC3F0}) // plain, unsigned, TOPS, all and wrapping
+                        for (const uint8_t num : {0, 1, 3, 17})
+                        {
+                            unpack(fast, static_cast<uint8_t>(0x60u | format), cycle, num, imm);
+                            unpack(general, static_cast<uint8_t>(0x70u | format), cycle, num, imm); // masked
+                            differing += std::memcmp(fast.getVU1Data(), general.getVU1Data(), PS2_VU1_DATA_SIZE) != 0;
+                            lost += fast.vif1_regs.mark != 0x1234u || general.vif1_regs.mark != 0x1234u;
+                        }
+            t.Equals(differing, 0u, "a mask that lets everything through should change nothing");
+            t.Equals(lost, 0u, "the command after the data should be found");
+        });
+
         tc.Run("VIF irq command sets STAT.INT and CODE until FBRST.STC clears it", [](TestCase &t)
         {
             PS2Memory mem;
@@ -927,6 +1012,28 @@ void register_ps2_memory_tests()
             t.Equals(order[0], static_cast<uint8_t>(0x11u), "PATH1 should be drained first");
             t.Equals(order[1], static_cast<uint8_t>(0x22u), "PATH2 should be drained second");
             t.Equals(order[2], static_cast<uint8_t>(0x33u), "PATH3 should be drained third");
+        });
+
+        tc.Run("GIF arbiter lets a packet straight through only when none waits", [](TestCase &t)
+        {
+            std::vector<const uint8_t *> places;
+            std::vector<uint8_t> order;
+            GifArbiter arbiter([&](const uint8_t *data, uint32_t)
+            {
+                places.push_back(data);
+                order.push_back(data[0]);
+            });
+            const std::vector<uint8_t> p1(16u, 0x11u), p2(16u, 0x22u), p3(16u, 0x33u);
+
+            arbiter.process(GifPathId::Path2, p2.data(), 16u);
+            t.IsTrue(places == std::vector<const uint8_t *>{p2.data()}, "a lone packet should not be copied");
+            arbiter.submit(GifPathId::Path3, p3.data(), 16u);
+            arbiter.process(GifPathId::Path1, p1.data(), 16u);
+            t.IsTrue(order == std::vector<uint8_t>{0x22u, 0x11u, 0x33u},
+                     "a queued packet should be arbitrated against, and leave with it");
+            t.IsTrue(arbiter.empty(), "nothing should be left waiting");
+            arbiter.process(GifPathId::Path2, p2.data(), 8u);
+            t.Equals(order.size(), static_cast<size_t>(3u), "less than a GIF tag is no packet");
         });
 
         tc.Run("VIF DIRECTHL stalls behind queued PATH3 IMAGE packets", [](TestCase &t)

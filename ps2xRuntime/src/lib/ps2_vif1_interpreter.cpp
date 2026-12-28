@@ -1,6 +1,8 @@
 // Based on Blackline Interactive implementation
 #include "runtime/ps2_memory.h"
+#include <algorithm>
 #include <cstring>
+#include <iterator>
 
 enum VIFCmd : uint8_t
 {
@@ -42,6 +44,49 @@ namespace
             return 0u;
 
         return static_cast<uint32_t>(tagLo & 0x7FFFu);
+    }
+
+    // An UNPACK that only widens and stores. Lanes the format has no element
+    // for keep what they held; a single element goes to all four.
+    struct PlainUnpack
+    {
+        uint8_t *memory;
+        const uint8_t *source;
+        uint32_t address, vectors, cl, wl; // wl <= cl
+    };
+
+    template <class Element, uint32_t Elements>
+    void unpackPlain(const PlainUnpack &unpack)
+    {
+        const uint8_t *source = unpack.source;
+        uint32_t address = unpack.address;
+        for (uint32_t left = unpack.vectors; left != 0u; address += unpack.cl)
+        {
+            const uint32_t block = std::min(left, unpack.wl);
+            for (uint32_t i = 0u; i < block; ++i)
+            {
+                Element elements[Elements];
+                std::memcpy(elements, source, sizeof(elements));
+                source += sizeof(elements);
+                uint32_t lanes[Elements == 1u ? 4u : Elements];
+                for (uint32_t lane = 0u; lane < std::size(lanes); ++lane)
+                    lanes[lane] = static_cast<uint32_t>(static_cast<int32_t>(elements[Elements == 1u ? 0u : lane]));
+                std::memcpy(unpack.memory + ((address + i) & 0x3FFu) * 16u, lanes, sizeof(lanes));
+            }
+            left -= block;
+        }
+    }
+
+    template <class Element>
+    void unpackPlain(const PlainUnpack &unpack, uint32_t elements)
+    {
+        switch (elements)
+        {
+        case 1u: return unpackPlain<Element, 1u>(unpack);
+        case 2u: return unpackPlain<Element, 2u>(unpack);
+        case 3u: return unpackPlain<Element, 3u>(unpack);
+        default: return unpackPlain<Element, 4u>(unpack);
+        }
     }
 }
 
@@ -542,7 +587,25 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
             const bool zeroExtend = (imm & 0x4000u) != 0u;
 
-            if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
+            // Nearly every UNPACK there is. The rest have masks, row
+            // arithmetic, fill cycles or the packed colour format.
+            const uint32_t rowMode = vif1_regs.mode & 3u;
+            if (!maskEnable && vl != 3u && cl >= wl && (rowMode == 0u || rowMode == 3u) &&
+                m_vu1Data && pos + totalBytes <= sizeBytes)
+            {
+                const PlainUnpack unpack{m_vu1Data, data + pos, vuAddr, writeVectorCount, cl, wl};
+                if (vl == 0u)
+                    unpackPlain<uint32_t>(unpack, vn + 1u);
+                else if (vl == 1u && zeroExtend)
+                    unpackPlain<uint16_t>(unpack, vn + 1u);
+                else if (vl == 1u)
+                    unpackPlain<int16_t>(unpack, vn + 1u);
+                else if (zeroExtend)
+                    unpackPlain<uint8_t>(unpack, vn + 1u);
+                else
+                    unpackPlain<int8_t>(unpack, vn + 1u);
+            }
+            else if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
             {
                 const uint8_t *srcBase = data + pos;
                 uint32_t srcIndex = 0u;

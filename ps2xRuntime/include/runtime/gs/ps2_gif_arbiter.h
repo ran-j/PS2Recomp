@@ -31,6 +31,9 @@ public:
     void setProcessPacketFn(ProcessPacketFn fn) { m_processFn = std::move(fn); }
 
     void submit(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool path2DirectHl = false);
+    // Submits and drains. A packet with nothing queued to arbitrate against
+    // goes straight through, without the copy.
+    void process(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool path2DirectHl = false);
 
     void drain();
     bool empty() const { return m_queue.empty(); }

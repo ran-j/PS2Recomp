@@ -309,7 +309,13 @@ public:
 
     // EE timers advance from the scheduler's emulated EE-cycle clock. The
     // returned mask uses bits 0..3 for newly raised TIM0..TIM3 interrupts.
-    uint32_t advanceEeTimers(uint64_t eeCycles) noexcept;
+    // This runs at every guest safe point, so the cycles only add up until a
+    // timer interrupts or somebody looks at one.
+    uint32_t advanceEeTimers(uint64_t eeCycles) noexcept
+    {
+        m_eeTimerLag += eeCycles;
+        return m_eeTimerLag < m_eeTimerDue ? 0u : moveEeTimers();
+    }
     [[nodiscard]] uint64_t cyclesUntilNextEeTimerInterrupt() const noexcept;
     void resetEeTimers() noexcept;
 
@@ -454,11 +460,12 @@ public:
     };
 
     std::array<EeTimer, 4> m_eeTimers{};
-    // True while any timer has CUE set. advanceEeTimers runs on every guest
-    // safe point; without this it walks all four timers each time even when
-    // the game never armed one.
-    bool m_anyEeTimerCued = false;
-    void refreshEeTimersCued() noexcept;
+    // Cycles the timers have yet to count, and how many of them bring the next
+    // interrupt.
+    uint64_t m_eeTimerLag = 0u;
+    uint64_t m_eeTimerDue = UINT64_MAX;
+    uint32_t moveEeTimers() noexcept;
+    void planEeTimers() noexcept;
     void queueCompletedDmacCause(uint32_t cause);
 };
 

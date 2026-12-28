@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <algorithm>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -403,22 +404,8 @@ bool PS2Memory::initialize(size_t ramSize)
 void PS2Memory::resetEeTimers() noexcept
 {
     m_eeTimers = {};
-    m_anyEeTimerCued = false;
-}
-
-void PS2Memory::refreshEeTimersCued() noexcept
-{
-    // Write path only: advanceEeTimers is the hot side and just reads the
-    // flag.
-    m_anyEeTimerCued = false;
-    for (const EeTimer &timer : m_eeTimers)
-    {
-        if ((timer.mode & kEeTimerModeCue) != 0u)
-        {
-            m_anyEeTimerCued = true;
-            return;
-        }
-    }
+    m_eeTimerLag = 0u;
+    planEeTimers();
 }
 
 uint32_t PS2Memory::takePendingVifInterrupts() noexcept
@@ -432,13 +419,11 @@ uint32_t PS2Memory::takePendingVifInterrupts() noexcept
     return m_pendingVifInterrupts.exchange(0u, std::memory_order_acq_rel);
 }
 
-uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
+uint32_t PS2Memory::moveEeTimers() noexcept
 {
-    if (eeCycles == 0u || !m_anyEeTimerCued)
-    {
-        return 0u;
-    }
-
+    const uint64_t eeCycles = std::exchange(m_eeTimerLag, 0u);
+    const uint64_t wholeSeconds = eeCycles / kEeClockHz;
+    const uint64_t remainingCycles = eeCycles % kEeClockHz;
     uint32_t interruptMask = 0u;
     for (size_t index = 0; index < m_eeTimers.size(); ++index)
     {
@@ -449,30 +434,9 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
         }
 
         const uint64_t clockHz = kEeTimerClockHz[timer.mode & kEeTimerModeClksMask];
-        uint64_t ticks = 0u;
-        if (eeCycles < kEeClockHz)
-        {
-            // The hot case by far: this runs on every guest safe point with a
-            // handful of cycles, so the two 64-bit divisions the general form
-            // needs are pure overhead. Below one EE second wholeSeconds is
-            // zero, and a sub-tick accumulation needs no division at all.
-            const uint64_t scaled = eeCycles * clockHz + timer.clockRemainder;
-            if (scaled < kEeClockHz)
-            {
-                timer.clockRemainder = scaled;
-                continue;
-            }
-            ticks = scaled / kEeClockHz;
-            timer.clockRemainder = scaled % kEeClockHz;
-        }
-        else
-        {
-            const uint64_t wholeSeconds = eeCycles / kEeClockHz;
-            const uint64_t remainingCycles = eeCycles % kEeClockHz;
-            const uint64_t scaled = remainingCycles * clockHz + timer.clockRemainder;
-            ticks = wholeSeconds * clockHz + scaled / kEeClockHz;
-            timer.clockRemainder = scaled % kEeClockHz;
-        }
+        const uint64_t scaled = remainingCycles * clockHz + timer.clockRemainder;
+        const uint64_t ticks = wholeSeconds * clockHz + scaled / kEeClockHz;
+        timer.clockRemainder = scaled % kEeClockHz;
         if (ticks == 0u)
         {
             continue;
@@ -518,15 +482,19 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
             interruptMask |= 1u << index;
         }
     }
+    planEeTimers();
     return interruptMask;
 }
 
 uint64_t PS2Memory::cyclesUntilNextEeTimerInterrupt() const noexcept
 {
-    if (!m_anyEeTimerCued)
-    {
-        return std::numeric_limits<uint64_t>::max();
-    }
+    constexpr uint64_t kNever = std::numeric_limits<uint64_t>::max();
+    return m_eeTimerDue == kNever ? kNever : m_eeTimerDue - m_eeTimerLag;
+}
+
+// The timers have to be up to date for this.
+void PS2Memory::planEeTimers() noexcept
+{
     uint64_t nearest = std::numeric_limits<uint64_t>::max();
     for (const EeTimer &timer : m_eeTimers)
     {
@@ -564,7 +532,7 @@ uint64_t PS2Memory::cyclesUntilNextEeTimerInterrupt() const noexcept
         const uint64_t cycles = (numerator + clockHz - 1u) / clockHz;
         nearest = std::min(nearest, std::max<uint64_t>(1u, cycles));
     }
-    return nearest;
+    m_eeTimerDue = nearest;
 }
 
 bool PS2Memory::isScratchpad(uint32_t address) const
@@ -1158,6 +1126,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
     {
+        moveEeTimers(); // brings no interrupt, or it would have been due before
         EeTimer &timer = m_eeTimers[timerIndex];
         switch (timerOffset)
         {
@@ -1174,7 +1143,6 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
             {
                 timer.clockRemainder = 0u;
             }
-            refreshEeTimersCued();
             break;
         }
         case kEeTimerCompareOffset:
@@ -1186,6 +1154,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
         default:
             return false;
         }
+        planEeTimers();
         return true;
     }
 
@@ -1903,13 +1872,12 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
         flushMaskedPath3Packets(false);
     }
 
-    if (m_gifArbiter)
+    if (m_gifArbiter && drainImmediately)
+        m_gifArbiter->process(pathId, data, sizeBytes, path2DirectHl);
+    else if (m_gifArbiter)
         m_gifArbiter->submit(pathId, data, sizeBytes, path2DirectHl);
     else if (m_gifPacketCallback)
         m_gifPacketCallback(data, sizeBytes);
-
-    if (m_gifArbiter && drainImmediately)
-        m_gifArbiter->drain();
 }
 
 void PS2Memory::processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount)
@@ -2229,6 +2197,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
     {
+        moveEeTimers();
         const EeTimer &timer = m_eeTimers[timerIndex];
         switch (timerOffset)
         {
