@@ -364,13 +364,14 @@ namespace ps2x::iop::detail
         case 37: // atob
             setV0(0);
             return true;
-        case 40: // _wmemcopy, count is 32-bit words
-            for (uint32_t i = 0; i < a2; ++i)
+        // _wmemcopy and _wmemset move whole words, but their size is in bytes.
+        case 40: // _wmemcopy(dst, src, bytes)
+            for (uint32_t i = 0; i < a2 / 4u; ++i)
                 m_memory.write32(a0 + i * 4u, m_memory.read32(a1 + i * 4u));
             setV0(a0);
             return true;
-        case 41:
-            for (uint32_t i = 0; i < a2; ++i)
+        case 41: // _wmemset(dst, word, bytes)
+            for (uint32_t i = 0; i < a2 / 4u; ++i)
                 m_memory.write32(a0 + i * 4u, a1);
             setV0(a0);
             return true;
