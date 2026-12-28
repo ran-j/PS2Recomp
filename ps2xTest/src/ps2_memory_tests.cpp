@@ -157,6 +157,31 @@ namespace
         appendU64(packet, 0u);
     }
 
+    struct RecordingTap final : GraphicsTap
+    {
+        std::vector<std::string> calls;
+        std::vector<std::shared_ptr<const DmaChain>> chains;
+
+        void vif1Chain(const std::shared_ptr<const DmaChain> &chain) override
+        {
+            calls.push_back("chain");
+            chains.push_back(chain);
+        }
+        void vif1ChainDone() override { calls.push_back("chain done"); }
+        void path3Packet(const uint8_t *, uint32_t sizeBytes) override
+        {
+            calls.push_back("path3 " + std::to_string(sizeBytes));
+        }
+        void gsRegister(uint8_t address, uint64_t) override
+        {
+            calls.push_back("register " + std::to_string(address));
+        }
+        void imageUpload(uint64_t, uint64_t, uint64_t, uint64_t, const uint8_t *, uint32_t sizeBytes) override
+        {
+            calls.push_back("image " + std::to_string(sizeBytes));
+        }
+    };
+
 }
 
 void register_ps2_memory_tests()
@@ -1496,6 +1521,86 @@ void register_ps2_memory_tests()
                          "MPG in a reference tag should upload the referenced code");
                 t.Equals(mem.takePendingVifInterrupts(), 2u,
                          "the tag's VIF interrupt should be delivered");
+            }
+        });
+
+        tc.Run("a graphics tap sees what the guest sends before it takes effect", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            RecordingTap tap;
+            GifArbiter arbiter([&](const uint8_t *, uint32_t sizeBytes)
+                               { tap.calls.push_back("gif " + std::to_string(sizeBytes)); });
+            GS gs;
+            gs.init(mem.getGSVRAM(), static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &mem.gs());
+            mem.setGifArbiter(&arbiter);
+            mem.setGraphicsTap(&tap);
+            gs.setGraphicsTap(&tap);
+
+            constexpr uint32_t kVif1Ch = 0x10009000u;
+            constexpr uint32_t kTag = 0x25000u, kMesh = 0x26000u;
+            uint8_t *rdram = mem.getRDRAM();
+            for (uint32_t i = 0u; i < 32u; ++i)
+                rdram[kMesh + i] = static_cast<uint8_t>(0x40u + i);
+            writeDmaTag(rdram, kTag, makeDmaTag(2u, 3u, kMesh)); // REF
+            mem.write32(kTag + 12u, makeVifCmd(0x6Cu, 2u, 0u));  // UNPACK V4-32
+            writeDmaTag(rdram, kTag + 16u, makeDmaTag(1u, 7u, 0u)); // END
+            mem.write32(kTag + 28u, makeVifCmd(0x50u, 0u, 1u));     // DIRECT
+            std::memset(rdram + kTag + 32u, 0, 16u);
+            mem.writeIORegister(kVif1Ch + 0x30u, kTag);
+            mem.writeIORegister(kVif1Ch, 0x145u); // DIR, CHAIN, TTE, STR
+            mem.processPendingTransfers();
+
+            const std::vector<uint8_t> packet(16u, 0u);
+            mem.submitGifPacket(GifPathId::Path3, packet.data(), 16u);
+            gs.writeRegister(GS_REG_TEXFLUSH, 0u);
+            t.IsTrue(tap.calls == std::vector<std::string>{"chain", "gif 16", "chain done", "path3 16", "gif 16",
+                                                           "register 63"},
+                     "every call should come in order, ahead of the work it announces");
+
+            t.Equals(tap.chains.size(), static_cast<size_t>(1u), "one chain was sent");
+            const DmaChain &chain = *tap.chains[0];
+            const std::vector<std::pair<uint32_t, uint32_t>> expected{
+                {0u, kTag + 8u}, {8u, kMesh}, {40u, kTag + 24u}, {48u, kTag + 32u}};
+            t.Equals(chain.data.size(), static_cast<size_t>(64u), "two tags' VIF codes and three quadwords");
+            t.Equals(chain.pieces.size(), expected.size(), "a tag's codes and its data are separate pieces");
+            for (size_t i = 0u; i < std::min(chain.pieces.size(), expected.size()); ++i)
+            {
+                const DmaChain::Piece &piece = chain.pieces[i];
+                const size_t end = i + 1u < chain.pieces.size() ? chain.pieces[i + 1u].offset : chain.data.size();
+                t.IsTrue(piece.offset == expected[i].first && piece.source == expected[i].second,
+                         "a piece should say where in guest memory it is from");
+                t.IsTrue(std::memcmp(chain.data.data() + piece.offset, rdram + piece.source, end - piece.offset) == 0,
+                         "and hold what is there");
+            }
+        });
+
+        tc.Run("a DMA chain a tap has kept stays as it was", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            RecordingTap tap;
+            mem.setGraphicsTap(&tap);
+            constexpr uint32_t kVif1Ch = 0x10009000u, kTag = 0x25000u, kChains = 20u;
+            writeDmaTag(mem.getRDRAM(), kTag, makeDmaTag(1u, 7u, 0u));
+            for (uint32_t i = 0u; i < kChains; ++i)
+            {
+                mem.write32(kTag + 16u, makeVifCmd(0x07u, 0u, static_cast<uint16_t>(i))); // MARK
+                mem.writeIORegister(kVif1Ch + 0x30u, kTag);
+                mem.writeIORegister(kVif1Ch, 0x105u);
+                mem.processPendingTransfers();
+                t.Equals(mem.vif1_regs.mark, i, "the chain should run");
+                // Every third one is let go, for its storage to be used again.
+                if (i % 3u == 2u)
+                    tap.chains[i] = nullptr;
+            }
+            for (uint32_t i = 0u; i < kChains; ++i)
+            {
+                uint32_t code = 0u;
+                if (tap.chains[i])
+                    std::memcpy(&code, tap.chains[i]->data.data(), sizeof(code));
+                t.IsTrue(!tap.chains[i] || code == makeVifCmd(0x07u, 0u, static_cast<uint16_t>(i)),
+                         "a later chain should not be gathered into one still in use");
             }
         });
 

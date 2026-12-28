@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <array>
 #include <functional>
+#include <memory>
 #include <vector>
 #include <unordered_map>
 #include <atomic>
@@ -12,6 +13,7 @@
 #include <mutex>
 
 #include "gs/ps2_gif_arbiter.h"
+#include "ps2_graphics_tap.h"
 #if defined(_MSC_VER)
 #include <intrin.h>
 #elif defined(USE_SSE2NEON)
@@ -271,6 +273,8 @@ public:
 
     // Initialize memory
     bool initialize(size_t ramSize = PS2_RAM_SIZE);
+    // Only what VIF1 and VU1 work in, for a pipeline beside the guest's own.
+    bool initializeGraphics();
 
     // Memory access methods
     uint8_t *getRDRAM() { return m_rdram; }
@@ -331,6 +335,21 @@ public:
     void setVu1MscalCallback(Vu1MscalCallback cb) { m_vu1MscalCallback = std::move(cb); }
     using Vu1MscntCallback = std::function<void(uint32_t top, uint32_t itop)>;
     void setVu1MscntCallback(Vu1MscntCallback cb) { m_vu1MscntCallback = std::move(cb); }
+
+    // Null to remove it. Not while the guest runs.
+    void setGraphicsTap(GraphicsTap *tap) { m_graphicsTap = tap; }
+
+    // What one VIF1 chain leaves for the next, for a pipeline beside the
+    // guest's own to go on from.
+    struct Vif1State
+    {
+        VIFRegisters registers{};
+        std::array<uint8_t, PS2_VU1_CODE_SIZE> code{};
+        std::array<uint8_t, PS2_VU1_DATA_SIZE> data{};
+        bool path3Masked = false;
+    };
+    Vif1State saveVif1() const;
+    void loadVif1(const Vif1State &state);
 
     uint8_t *getVU1Code() { return m_vu1Code; }
     const uint8_t *getVU1Code() const { return m_vu1Code; }
@@ -427,11 +446,17 @@ public:
         bool fromScratchpad = false;
         uint32_t srcAddr = 0;
         uint32_t qwc = 0;
-        std::vector<uint8_t> chainData;
+        std::shared_ptr<DmaChain> chain;
     };
     std::vector<PendingTransfer> m_pendingGifTransfers;
     std::vector<PendingTransfer> m_pendingVif0Transfers;
     std::vector<PendingTransfer> m_pendingVif1Transfers;
+    // Chains to gather into again once nobody else holds them: a field kicks
+    // dozens, some of megabytes.
+    std::vector<std::shared_ptr<DmaChain>> m_chains;
+    std::shared_ptr<DmaChain> takeChain();
+    void processVIF1Piece(const uint8_t *data, uint32_t sizeBytes, uint32_t source);
+    GraphicsTap *m_graphicsTap = nullptr;
     std::mutex m_completedDmacMutex;
     std::vector<uint32_t> m_completedDmacCauses;
 

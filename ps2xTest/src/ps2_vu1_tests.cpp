@@ -1,7 +1,10 @@
 #include "MiniTest.h"
+#include "ps2_runtime.h"
 #include "runtime/gs/ps2_gif_arbiter.h"
+#include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
+#include "runtime/ps2_graphics_replica.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_vu1.h"
 #include "../../ps2xRuntime/src/lib/vu/ps2_vu1_fmac.h"
@@ -15,6 +18,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <vector>
 
 namespace
@@ -197,6 +201,70 @@ namespace
     {
         const uint8_t *src = reinterpret_cast<const uint8_t *>(&value);
         bytes.insert(bytes.end(), src, src + sizeof(value));
+    }
+
+    void appendU64(std::vector<uint8_t> &bytes, uint64_t value)
+    {
+        appendU32(bytes, static_cast<uint32_t>(value));
+        appendU32(bytes, static_cast<uint32_t>(value >> 32));
+    }
+
+    struct RegisterWrite
+    {
+        uint64_t value;
+        uint8_t address;
+    };
+
+    std::vector<uint8_t> registerPacket(const std::vector<RegisterWrite> &writes, bool eop = true)
+    {
+        std::vector<uint8_t> packet;
+        appendU64(packet, makeGifTag(static_cast<uint16_t>(writes.size()), GIF_FMT_PACKED, 1u, eop));
+        appendU64(packet, 0xEu); // A+D
+        for (const RegisterWrite &write : writes)
+        {
+            appendU64(packet, write.value);
+            appendU64(packet, write.address);
+        }
+        return packet;
+    }
+
+    // Uploads a row of four pixels to `page` of local memory.
+    std::vector<uint8_t> imagePacket(uint32_t page, uint32_t firstPixel)
+    {
+        std::vector<uint8_t> packet =
+            registerPacket({{(static_cast<uint64_t>(page * 32u) << 32) | (1ull << 48), GS_REG_BITBLTBUF},
+                            {0u, GS_REG_TRXPOS},
+                            {4u | (1ull << 32), GS_REG_TRXREG},
+                            {0u, GS_REG_TRXDIR}},
+                           false);
+        appendU64(packet, makeGifTag(1u, GIF_FMT_IMAGE, 0u, true));
+        appendU64(packet, 0u);
+        for (uint32_t x = 0u; x < 4u; ++x)
+            appendU32(packet, firstPixel + x);
+        return packet;
+    }
+
+    bool hasRow(const GS &gs, uint32_t page, uint32_t firstPixel)
+    {
+        for (uint32_t x = 0u; x < 4u; ++x)
+            if (gs.ReadVram(GS_PSM_CT32, page * 32u, 1u, x, 0u) != firstPixel + x)
+                return false;
+        return true;
+    }
+
+    // A VIF1 list with a program at 0 that kicks what the list puts at 0.
+    std::vector<uint8_t> kickingList(const std::vector<uint8_t> &kicked)
+    {
+        std::vector<uint8_t> list;
+        appendU32(list, makeVifCmd(0x4Au, 2u, 0u)); // MPG: XGKICK of address 0, and the end
+        appendU32(list, makeVuLowerSpecial(0x6Cu, 0u));
+        appendU32(list, kVuUpperNop | 0x40000000u);
+        appendU32(list, 0x8000033Cu);
+        appendU32(list, kVuUpperNop);
+        appendU32(list, makeVifCmd(0x01u, 0u, 0x0101u)); // STCYCL
+        appendU32(list, makeVifCmd(0x6Cu, static_cast<uint8_t>(kicked.size() / 16u), 0u)); // UNPACK V4-32
+        list.insert(list.end(), kicked.begin(), kicked.end());
+        return list;
     }
 
     void uploadVu1Mpg(PS2Memory &mem, uint16_t instructionAddress, uint32_t lower, uint32_t upper)
@@ -3314,6 +3382,90 @@ void register_ps2_vu1_tests()
                 }
             }
             t.IsTrue(imageOk, "MSCAL-triggered XGKICK should route PATH1 packet into GS VRAM");
+        });
+
+        tc.Run("a graphics replica draws with nothing of the guest's", [](TestCase &t)
+        {
+            Vu1Fixture guest;
+            t.IsTrue(guest.initialize(), "VU1 fixture should initialize");
+            std::memset(guest.code, 0x5A, PS2_VU1_CODE_SIZE);
+            std::memset(guest.data, 0xA5, PS2_VU1_DATA_SIZE);
+            const std::vector<uint8_t> code(guest.code, guest.code + PS2_VU1_CODE_SIZE);
+            const std::vector<uint8_t> data(guest.data, guest.data + PS2_VU1_DATA_SIZE);
+            const std::vector<uint8_t> vram(guest.mem.getGSVRAM(), guest.mem.getGSVRAM() + PS2_GS_VRAM_SIZE);
+            const uint8_t *scratchpad = ps2GetScratchpadHostPtr();
+
+            std::vector<uint8_t> list = kickingList(imagePacket(0u, 0x11223300u));
+            appendU32(list, makeVifCmd(0x14u, 0u, 0u)); // MSCAL
+            const std::vector<uint8_t> direct = imagePacket(1u, 0x44556600u);
+            {
+                GraphicsReplica replica(std::make_unique<GSCpuBackend>());
+                replica.vif1(list.data(), static_cast<uint32_t>(list.size()));
+                replica.path3(direct.data(), static_cast<uint32_t>(direct.size()));
+                t.IsTrue(hasRow(replica.gs(), 0u, 0x11223300u) && hasRow(replica.gs(), 1u, 0x44556600u),
+                         "what VU1 kicked and what came on PATH3 should both be in its local memory");
+            }
+
+            t.IsTrue(std::memcmp(guest.code, code.data(), code.size()) == 0 &&
+                         std::memcmp(guest.data, data.data(), data.size()) == 0,
+                     "the guest's VU1 memory should be as it was");
+            t.IsTrue(std::memcmp(guest.mem.getGSVRAM(), vram.data(), vram.size()) == 0,
+                     "the guest's local memory should be as it was");
+            t.IsTrue(scratchpad && ps2GetScratchpadHostPtr() == scratchpad,
+                     "the guest should keep its scratchpad when a replica comes and goes");
+        });
+
+        tc.Run("a graphics replica goes on from the guest's hardware and keeps up without drawing", [](TestCase &t)
+        {
+            constexpr uint32_t kTexture = 0x80112200u, kKicked = 0x80334400u, kLater = 0x80556600u;
+            PS2Runtime guest;
+            t.IsTrue(guest.memory().initialize(), "runtime memory initialize should succeed");
+            guest.gs().init(guest.memory().getGSVRAM(), static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &guest.memory().gs());
+
+            // Sent once and long ago: a texture, the registers for it, and a program with its data.
+            for (const std::vector<uint8_t> &packet :
+                 {imagePacket(1u, kTexture),
+                  registerPacket({{1ull << 16, GS_REG_FRAME_1},
+                                  {1ull << 32, GS_REG_ZBUF_1},
+                                  {(63ull << 16) | (31ull << 48), GS_REG_SCISSOR_1},
+                                  {0u, GS_REG_XYOFFSET_1},
+                                  {3ull << 16, GS_REG_TEST_1},
+                                  {1u, GS_REG_PRMODECONT},
+                                  {32u | (1ull << 14) | (2ull << 26) | (1ull << 34) | (1ull << 35), GS_REG_TEX0_1}})})
+                guest.gs().processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
+            const std::vector<uint8_t> list = kickingList(imagePacket(2u, kKicked));
+            guest.memory().processVIF1Data(list.data(), static_cast<uint32_t>(list.size()));
+
+            GraphicsReplica replica(std::make_unique<GSCpuBackend>());
+            replica.loadState(GraphicsReplica::stateOf(guest));
+            const std::vector<uint8_t> sprite = registerPacket({{GS_PRIM_SPRITE | 0x110u, GS_REG_PRIM},
+                                                                {0u, GS_REG_UV},
+                                                                {0u, GS_REG_XYZ2},
+                                                                {64u | (16u << 16), GS_REG_UV},
+                                                                {64u | (16u << 16), GS_REG_XYZ2}});
+            const uint32_t mscal = makeVifCmd(0x14u, 0u, 0u);
+            const auto draw = [&]
+            {
+                replica.path3(sprite.data(), static_cast<uint32_t>(sprite.size()));
+                replica.vif1(reinterpret_cast<const uint8_t *>(&mscal), sizeof(mscal));
+            };
+
+            replica.setDrawing(false);
+            draw();
+            const std::vector<uint8_t> later = imagePacket(3u, kLater);
+            replica.path3(later.data(), static_cast<uint32_t>(later.size()));
+            t.IsTrue(hasRow(replica.gs(), 3u, kLater), "an upload should arrive with drawing off");
+            t.IsTrue(!hasRow(replica.gs(), 0u, kTexture) && !hasRow(replica.gs(), 2u, kKicked),
+                     "nothing should be drawn, and no program run");
+
+            replica.setDrawing(true);
+            draw();
+            t.IsTrue(hasRow(replica.gs(), 0u, kTexture),
+                     "a sprite should be drawn with the texture and the registers the guest had set");
+            t.IsTrue(hasRow(replica.gs(), 2u, kKicked), "the guest's program should run with its data");
+            t.IsTrue(!hasRow(guest.gs(), 0u, kTexture) && !hasRow(guest.gs(), 2u, kKicked) &&
+                         !hasRow(guest.gs(), 3u, kLater) && hasRow(guest.gs(), 1u, kTexture),
+                     "the guest should notice none of it");
         });
 
         tc.Run("standalone VU1 code honors the nullable PS2Memory API", [](TestCase &t)

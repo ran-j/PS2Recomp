@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <algorithm>
 #include <string>
@@ -243,7 +244,6 @@ static inline uint32_t gs_vram_offset(uint32_t basePage, uint32_t x, uint32_t y,
 PS2Memory::PS2Memory()
     : m_rdram(nullptr), m_scratchpad(nullptr), iop_ram(nullptr), m_seenGifCopy(false), m_gsVRAM(nullptr)
 {
-    ps2SetScratchpadHostPtr(nullptr);
 }
 
 PS2Memory::~PS2Memory()
@@ -256,7 +256,8 @@ PS2Memory::~PS2Memory()
 
     if (m_scratchpad)
     {
-        ps2SetScratchpadHostPtr(nullptr);
+        if (ps2GetScratchpadHostPtr() == m_scratchpad)
+            ps2SetScratchpadHostPtr(nullptr);
         delete[] m_scratchpad;
         m_scratchpad = nullptr;
     }
@@ -399,6 +400,43 @@ bool PS2Memory::initialize(size_t ramSize)
         cleanup();
         return false;
     }
+}
+
+bool PS2Memory::initializeGraphics()
+{
+    // Not the scratchpad above all: its host pointer is the guest's alone.
+    if (m_rdram || m_vu1Code)
+        return false;
+    m_vu1Code = new (std::nothrow) uint8_t[PS2_VU1_CODE_SIZE]();
+    m_vu1Data = new (std::nothrow) uint8_t[PS2_VU1_DATA_SIZE]();
+    std::memset(&gs_regs, 0, sizeof(gs_regs));
+    std::memset(&vif0_regs, 0, sizeof(vif0_regs));
+    std::memset(&vif1_regs, 0, sizeof(vif1_regs));
+    std::memset(dma_regs, 0, sizeof(dma_regs));
+    markVU1CodeModified();
+    return m_vu1Code && m_vu1Data;
+}
+
+PS2Memory::Vif1State PS2Memory::saveVif1() const
+{
+    Vif1State state;
+    state.registers = vif1_regs;
+    std::memcpy(state.code.data(), m_vu1Code, state.code.size());
+    std::memcpy(state.data.data(), m_vu1Data, state.data.size());
+    state.path3Masked = m_path3Masked;
+    return state;
+}
+
+void PS2Memory::loadVif1(const Vif1State &state)
+{
+    vif1_regs = state.registers;
+    std::memcpy(m_vu1Code, state.code.data(), state.code.size());
+    std::memcpy(m_vu1Data, state.data.data(), state.data.size());
+    m_path3Masked = state.path3Masked;
+    m_path3MaskedFifo.clear();
+    m_vif1PendingPath2ImageQwc = 0u;
+    m_vif1PendingPath2DirectHl = false;
+    markVU1CodeModified();
 }
 
 void PS2Memory::resetEeTimers() noexcept
@@ -1343,10 +1381,14 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     std::array<uint32_t, 4> cycleCheckpoint{tagAddr, asr0, asr1, asp};
                     uint64_t cyclePower = 1u;
                     uint64_t cycleDistance = 0u;
-                    std::vector<uint8_t> chainBuf;
+                    std::shared_ptr<DmaChain> chain = takeChain();
+                    std::vector<uint8_t> &chainBuf = chain->data;
+                    const bool wantsPieces = m_graphicsTap && channelBase == 0x10009000u;
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
                     {
+                        if (wantsPieces)
+                            chain->pieces.push_back({static_cast<uint32_t>(chainBuf.size()), srcAddr});
                         const uint64_t bytes64 = static_cast<uint64_t>(qwCount) * 16ull;
                         uint32_t bytes = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
                         const bool scratch = isScratchpad(srcAddr);
@@ -1392,6 +1434,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             return;
 
                         // With TTE, every tag supplies two VIFcodes before its payload.
+                        if (wantsPieces)
+                            chain->pieces.push_back({static_cast<uint32_t>(chainBuf.size()), localTagAddr + 8u});
                         chainBuf.insert(chainBuf.end(), localBase + tagPhys + 8u, localBase + tagPhys + 16u);
                     };
 
@@ -1540,7 +1584,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         pt.fromScratchpad = false;
                         pt.srcAddr = 0;
                         pt.qwc = 0;
-                        pt.chainData = std::move(chainBuf);
+                        pt.chain = std::move(chain);
                         if (channelBase == 0x1000A000)
                         {
                             m_pendingGifTransfers.push_back(std::move(pt));
@@ -1554,10 +1598,6 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             m_pendingVif0Transfers.push_back(std::move(pt));
                         }
                     }
-                    // else if (channelBase == 0x10009000u)
-                    // {
-
-                    // }
                 }
                 else if (qwc > 0)
                 {
@@ -1590,17 +1630,54 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     return false;
 }
 
+std::shared_ptr<DmaChain> PS2Memory::takeChain()
+{
+    static constexpr size_t kKeptChains = 8u, kKeptBytes = 8u * 1024u * 1024u;
+    for (std::shared_ptr<DmaChain> &chain : m_chains)
+    {
+        if (chain.use_count() != 1)
+            continue;
+        // Whoever let go of it last may have read it on another thread.
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (chain->data.capacity() > kKeptBytes)
+            chain = std::make_shared<DmaChain>();
+        chain->data.clear();
+        chain->pieces.clear();
+        return chain;
+    }
+    auto chain = std::make_shared<DmaChain>();
+    if (m_chains.size() < kKeptChains)
+        m_chains.push_back(chain);
+    return chain;
+}
+
+// A transfer without tags, straight from memory. A tap may keep what it is
+// given, so it gets a copy.
+void PS2Memory::processVIF1Piece(const uint8_t *data, uint32_t sizeBytes, uint32_t source)
+{
+    if (m_graphicsTap)
+    {
+        const std::shared_ptr<DmaChain> chain = takeChain();
+        chain->data.assign(data, data + sizeBytes);
+        chain->pieces.push_back({0u, source});
+        m_graphicsTap->vif1Chain(chain);
+    }
+    processVIF1Data(data, sizeBytes);
+    if (m_graphicsTap)
+        m_graphicsTap->vif1ChainDone();
+}
+
 void PS2Memory::processPendingTransfers()
 {
     const bool hadGif = !m_pendingGifTransfers.empty();
     for (size_t idx = 0; idx < m_pendingGifTransfers.size(); ++idx)
     {
         auto &p = m_pendingGifTransfers[idx];
-        if (!p.chainData.empty())
+        if (p.chain)
         {
             m_seenGifCopy = true;
             m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
-            submitGifPacket(GifPathId::Path3, p.chainData.data(), static_cast<uint32_t>(p.chainData.size()), false);
+            submitGifPacket(GifPathId::Path3, p.chain->data.data(), static_cast<uint32_t>(p.chain->data.size()), false);
         }
         else if (p.qwc > 0)
         {
@@ -1660,9 +1737,9 @@ void PS2Memory::processPendingTransfers()
     const bool hadVif0 = !m_pendingVif0Transfers.empty();
     for (auto &p : m_pendingVif0Transfers)
     {
-        if (!p.chainData.empty())
+        if (p.chain)
         {
-            processVIF0Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
+            processVIF0Data(p.chain->data.data(), static_cast<uint32_t>(p.chain->data.size()));
         }
         else if (p.qwc > 0)
         {
@@ -1718,9 +1795,13 @@ void PS2Memory::processPendingTransfers()
     const bool hadVif1 = !m_pendingVif1Transfers.empty();
     for (auto &p : m_pendingVif1Transfers)
     {
-        if (!p.chainData.empty())
+        if (p.chain)
         {
-            processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
+            if (m_graphicsTap)
+                m_graphicsTap->vif1Chain(p.chain);
+            processVIF1Data(p.chain->data.data(), static_cast<uint32_t>(p.chain->data.size()));
+            if (m_graphicsTap)
+                m_graphicsTap->vif1ChainDone();
         }
         else if (p.qwc > 0)
         {
@@ -1747,7 +1828,7 @@ void PS2Memory::processPendingTransfers()
                         chunk = PS2_SCRATCHPAD_SIZE - srcPhys;
                     if (chunk == 0)
                         break;
-                    processVIF1Data(m_scratchpad + srcPhys, chunk);
+                    processVIF1Piece(m_scratchpad + srcPhys, chunk, PS2_SCRATCHPAD_BASE + srcPhys);
                     bytesLeft -= chunk;
                     srcPhys += chunk;
                 }
@@ -1764,7 +1845,7 @@ void PS2Memory::processPendingTransfers()
                         chunk = PS2_RAM_SIZE - srcPhys;
                     if (chunk == 0)
                         break;
-                    processVIF1Data(srcPhys, chunk);
+                    processVIF1Piece(m_rdram + srcPhys, chunk, srcPhys);
                     bytesLeft -= chunk;
                     srcPhys += chunk;
                 }
@@ -1864,6 +1945,8 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
 
     if (pathId == GifPathId::Path3)
     {
+        if (m_graphicsTap)
+            m_graphicsTap->path3Packet(data, sizeBytes);
         if (m_path3Masked)
         {
             m_path3MaskedFifo.emplace_back(data, data + sizeBytes);
@@ -2085,6 +2168,8 @@ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint3
     m_dmaStartCount.fetch_add(1, std::memory_order_relaxed);
     m_seenGifCopy = true;
     m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
+    if (m_graphicsTap)
+        m_graphicsTap->imageUpload(setupRegs[0], setupRegs[1], setupRegs[2], setupRegs[3], imageData, imageBytes);
     gs.uploadImageNative(setupRegs[0], setupRegs[1], setupRegs[2], setupRegs[3], imageData, imageBytes);
 
     m_ioRegisters[GIF_CHANNEL + 0x30u] = finalTadr;
@@ -2162,6 +2247,9 @@ bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t c
         return false;
     if (!gs.processNativePackedGIFPacket(payload, payloadBytes))
         return false;
+    // Only now: a refused packet comes back as an ordinary PATH3 transfer.
+    if (m_graphicsTap)
+        m_graphicsTap->path3Packet(payload, payloadBytes);
 
     m_dmaStartCount.fetch_add(1, std::memory_order_relaxed);
     m_seenGifCopy = true;
