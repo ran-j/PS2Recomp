@@ -597,6 +597,45 @@ void register_ps2_runtime_io_tests()
             t.IsTrue(std::filesystem::exists(hostPath), "sceMcOpen/sceMcWrite should create the host file under mcRoot");
         });
 
+        tc.Run("sceMcOpen with the create flag alone returns a writable file", [](TestCase &t)
+        {
+            TestContext test;
+
+            constexpr uint32_t fileAddr = GUEST_STRING_AREA_START + 0xC00;
+            constexpr uint32_t writeBufAddr = GUEST_BUFFER_AREA_START + 0xA00;
+            const std::string payload = "created without access bits";
+            writeGuestString(test.rdram.data(), fileAddr, "/created.bin");
+            std::memcpy(test.rdram.data() + writeBufAddr, payload.data(), payload.size());
+
+            clearContext(test.ctx);
+            ps2_stubs::sceMcInit(test.rdram.data(), &test.ctx, nullptr);
+
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, 0u);
+            setRegU32(test.ctx, 5, 0u);
+            setRegU32(test.ctx, 6, fileAddr);
+            setRegU32(test.ctx, 7, PS2_FIO_O_CREAT);
+            ps2_stubs::sceMcOpen(test.rdram.data(), &test.ctx, nullptr);
+            const int32_t fd = syncMc(test.rdram);
+            t.IsTrue(fd > 0, "the create flag alone should open the new file");
+
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, static_cast<uint32_t>(fd));
+            setRegU32(test.ctx, 5, writeBufAddr);
+            setRegU32(test.ctx, 6, static_cast<uint32_t>(payload.size()));
+            ps2_stubs::sceMcWrite(test.rdram.data(), &test.ctx, nullptr);
+            t.Equals(syncMc(test.rdram), static_cast<int32_t>(payload.size()), "the new file should accept writes");
+
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, static_cast<uint32_t>(fd));
+            ps2_stubs::sceMcClose(test.rdram.data(), &test.ctx, nullptr);
+            t.Equals(syncMc(test.rdram), 0, "sceMcClose should succeed");
+
+            std::error_code ec;
+            t.Equals(static_cast<uint32_t>(std::filesystem::file_size(test.paths.mcRoot / "created.bin", ec)),
+                     static_cast<uint32_t>(payload.size()), "the host file should hold the written bytes");
+        });
+
         tc.Run("sceMcGetDir includes dot entries and file metadata", [](TestCase &t)
         {
             TestContext test;
