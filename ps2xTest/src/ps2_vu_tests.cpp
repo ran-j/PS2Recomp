@@ -10,6 +10,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -82,6 +84,58 @@ namespace
 
 void register_ps2_vu_tests()
 {
+    MiniTest::Case("PS2FPUConversions", [](TestCase &tc)
+    {
+        // volatile, so that the processor converts and not the compiler.
+        tc.Run("CVT_W_S_cuts_the_fraction_off", [](TestCase &t)
+        {
+            const std::pair<float, int32_t> cases[] = {
+                {0.0f, 0}, {0.5f, 0}, {-0.5f, 0}, {0.99999994f, 0}, {1.5f, 1}, {-1.5f, -1},
+                {7.6f, 7}, {-7.6f, -7}, {265.5f, 265}, {393.5f, 393}, {8388607.5f, 8388607}};
+            for (const auto &[from, to] : cases)
+            {
+                volatile float value = from;
+                t.Equals(FPU_CVT_W_S(value), to, "CVT.W.S should round " + std::to_string(from) + " toward zero");
+            }
+        });
+
+        tc.Run("CVT_W_S_stops_at_the_largest_integers", [](TestCase &t)
+        {
+            const std::pair<uint32_t, int32_t> cases[] = {
+                {0x4EFFFFFFu, 2147483520}, {0x4F000000u, INT32_MAX}, {0x7F800000u, INT32_MAX}, {0x7FFFFFFFu, INT32_MAX},
+                {0xCEFFFFFFu, -2147483520}, {0xCF000000u, INT32_MIN}, {0xFF800000u, INT32_MIN}, {0xFFFFFFFFu, INT32_MIN}};
+            for (const auto &[bits, to] : cases)
+            {
+                volatile float value = std::bit_cast<float>(bits);
+                t.Equals(FPU_CVT_W_S(value), to, "CVT.W.S should clamp large numbers by their sign");
+            }
+        });
+
+        tc.Run("CVT_S_W_rounds_toward_zero", [](TestCase &t)
+        {
+            const std::pair<int32_t, float> cases[] = {
+                {0, 0.0f}, {1, 1.0f}, {-1, -1.0f}, {16777216, 16777216.0f}, {16777217, 16777216.0f},
+                {16777219, 16777218.0f}, {-16777219, -16777218.0f}, {INT32_MAX, 2147483520.0f}, {INT32_MIN, -2147483648.0f}};
+            for (const auto &[from, to] : cases)
+            {
+                volatile int32_t value = from;
+                t.Equals(FPU_CVT_S_W(value), to, "CVT.S.W should cut off what a float has no room for");
+            }
+        });
+
+        // The way games turn rand() into one of n: the last one must be n - 1.
+        tc.Run("Largest_random_number_stays_in_range", [](TestCase &t)
+        {
+            volatile int32_t largest = INT32_MAX;
+            const float unit = FPU_DIV_S(FPU_CVT_S_W(largest), 2147483648.0f);
+            t.IsTrue(unit < 1.0f, "rand() / 2^31 should stay below 1");
+            int wrong = 0;
+            for (int32_t n = 1; n <= 1000; ++n)
+                wrong += FPU_CVT_W_S(FPU_MUL_S(unit, FPU_CVT_S_W(n))) != n - 1;
+            t.Equals(wrong, 0, "the largest number should pick the last of n entries, for every n up to 1000");
+        });
+    });
+
     MiniTest::Case("PS2VU0Math", [](TestCase &tc)
     {
         tc.Run("MulVector_componentwise", [](TestCase &t)
