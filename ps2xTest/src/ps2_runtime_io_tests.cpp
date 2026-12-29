@@ -646,6 +646,9 @@ void register_ps2_runtime_io_tests()
             constexpr uint32_t formatAddr = GUEST_BUFFER_AREA_START + 0x908;
 
             clearContext(test.ctx);
+            ps2_stubs::sceMcInit(test.rdram.data(), &test.ctx, nullptr);
+
+            clearContext(test.ctx);
             setRegU32(test.ctx, 4, 0u);
             setRegU32(test.ctx, 5, 0u);
             setRegU32(test.ctx, 6, typeAddr);
@@ -655,7 +658,9 @@ void register_ps2_runtime_io_tests()
             ps2_stubs::sceMcGetInfo(test.rdram.data(), &test.ctx, nullptr);
 
             int32_t cmd = 0;
-            t.Equals(syncMc(test.rdram, &cmd), 0, "formatted cards should report success through sceMcSync");
+            t.Equals(syncMc(test.rdram, &cmd), -1, "the first GetInfo should report a newly inserted formatted card");
+            ps2_stubs::sceMcGetInfo(test.rdram.data(), &test.ctx, nullptr);
+            t.Equals(syncMc(test.rdram, &cmd), 0, "later GetInfo calls should report the same card");
             t.Equals(cmd, 0x01, "sceMcSync should report GETINFO as the last command");
             t.Equals(readGuestS32(test.rdram.data(), typeAddr), 2, "sceMcGetInfo should report a PS2 memory card");
             t.Equals(readGuestS32(test.rdram.data(), formatAddr), 1, "sceMcGetInfo should report a formatted card");
