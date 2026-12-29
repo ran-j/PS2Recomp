@@ -284,6 +284,37 @@ namespace
         ctx->pc = 0u;
     }
 
+    constexpr uint32_t kMpegRatePictures = 6u;
+    uint32_t gMpegRatePicturesServed = 0u;
+    uint64_t gMpegRateFirstTick = 0u;
+    uint64_t gMpegRateLastTick = 0u;
+    uint32_t gMpegRateCrtMode = 2u;
+
+    void testMpegRateMain(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        // Entered again after every picture: a GetPicture that waited resumes here once it is done.
+        const uint64_t tick = runtime->eeScheduler().currentVSyncTick();
+        if (gMpegRatePicturesServed == 0u)
+        {
+            setRegU32(*ctx, 4, 1u);
+            setRegU32(*ctx, 5, gMpegRateCrtMode);
+            setRegU32(*ctx, 6, 0u);
+            ps2_syscalls::GsSetCrt(rdram, ctx, runtime);
+            gMpegRateFirstTick = tick;
+        }
+        gMpegRateLastTick = tick;
+        if (gMpegRatePicturesServed == kMpegRatePictures)
+        {
+            ctx->pc = 0u;
+            runtime->requestStop();
+            return;
+        }
+        ++gMpegRatePicturesServed;
+        setRegU32(*ctx, 4, kMpegNoDuplicateHandle);
+        setRegU32(*ctx, 5, kMpegNoDuplicateImage);
+        ps2_stubs::sceMpegGetPicture(rdram, ctx, runtime);
+    }
+
     void testRecordMpegStreamCallback(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         if (!rdram || !ctx)
@@ -832,6 +863,34 @@ void register_ps2_runtime_expansion_tests()
                      "EOF should resume the blocked GetPicture continuation");
             t.Equals(Ps2FastRead32(rdram.data(), kMpegNoDuplicateHandle + 0x08u), 1u,
                      "only the injected decoder frame should be counted as served");
+        });
+
+        tc.Run("sceMpegGetPicture keeps the movie frame rate in a PAL mode", [](TestCase &t)
+        {
+            auto ticksForPictures = [](uint32_t crtMode)
+            {
+                PS2Runtime runtime;
+                runtime.memory().initialize();
+                std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+                ps2_stubs::resetMpegStubState();
+                ps2_stubs::notifyMpegCdStreamStart();
+                for (uint32_t i = 0u; i < kMpegRatePictures; ++i)
+                {
+                    ps2_stubs::enqueueMpegDecodedFrameForTesting(kMpegNoDuplicateHandle);
+                }
+                runtime.registerFunction(kMpegNoDuplicateMainPc, testMpegRateMain);
+                gMpegRatePicturesServed = 0u;
+                gMpegRateCrtMode = crtMode;
+                R5900Context mainContext{};
+                mainContext.pc = kMpegNoDuplicateMainPc;
+                runtime.eeScheduler().reset(rdram.data(), mainContext);
+                runtime.eeScheduler().run();
+                return gMpegRateLastTick - gMpegRateFirstTick;
+            };
+
+            // Five 29.97 Hz picture intervals: 10 NTSC fields, 8.34 (so the 9th) PAL fields.
+            t.Equals(ticksForPictures(2u), static_cast<uint64_t>(10u), "NTSC should show a picture every two fields");
+            t.Equals(ticksForPictures(3u), static_cast<uint64_t>(9u), "PAL should not slow the movie down");
         });
 
         tc.Run("sceSdRemote isolates voice transfers from block streaming state", [](TestCase &t)
