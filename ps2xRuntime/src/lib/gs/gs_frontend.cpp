@@ -3,6 +3,7 @@
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_pad_host.h"
+#include "runtime/ps2_graphics_tap.h"
 
 #include <atomic>
 #include <algorithm>
@@ -162,6 +163,9 @@ void GS::reset()
     m_trxdir = 3;
     m_vtxCount = 0;
     m_vtxIndex = 0;
+    m_runVertices.resize(kMaxRunVertices);
+    m_runPrimitives = 0u;
+    m_drawStateStale = true;
     m_preferredDisplaySourceFrame = {};
     m_preferredDisplayDestFbp = 0;
     m_hasPreferredDisplaySource = false;
@@ -200,6 +204,34 @@ void GS::reset()
 GSContext &GS::activeContext()
 {
     return m_ctx[m_prim.ctxt ? 1 : 0];
+}
+
+GS::State GS::saveState()
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    State state{*this, {}};
+    if (m_backend)
+    {
+        flushDraws();
+        m_backend->Flush();
+        m_backend->SnapshotVram(state.localMemory);
+    }
+    return state;
+}
+
+void GS::loadState(const State &state)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    m_runPrimitives = 0u;
+    static_cast<GSCommandState &>(*this) = state.commands;
+    m_drawStateStale = true;
+    if (!m_backend || !m_localMemoryStorage)
+        return;
+    // Nothing may write to the storage any more when it changes.
+    m_backend->Reset();
+    std::memcpy(m_localMemoryStorage, state.localMemory.data(),
+                std::min<size_t>(state.localMemory.size(), m_localMemorySize));
+    m_backend->Initialize(m_localMemoryStorage, m_localMemorySize);
 }
 
 void GS::snapshotVRAM()
@@ -564,7 +596,47 @@ void GS::latchHostPresentationFrame()
         m_backend->Sync(GSSyncReason::Presentation);
         frame = m_backend->Present(request);
     }
+    ticket.reset();
+    backendLock.unlock();
+    recordHostPresentation(std::move(frame), true);
+}
 
+GSPresentationTicket GS::prepareHostPresentation()
+{
+    // The state lock alone keeps the backend: whoever replaces it needs both.
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    if (!m_backend || !m_privRegs || !m_backend->QueuesPreparedPresentation())
+        return {};
+    return m_backend->PreparePresentation(buildPresentationRequestUnlocked());
+}
+
+void GS::showHostPresentation(const GSPresentationTicket &ticket)
+{
+    PresentationFrame frame{};
+    {
+        std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+        if (!m_backend || !ticket)
+            return;
+        frame = m_backend->DisplayPreparedPresentation(ticket);
+    }
+    // Whoever has the state may be waiting for the backend, and the backend for
+    // one of the caller's pictures.
+    recordHostPresentation(std::move(frame), false);
+}
+
+GSPresentationTicket GS::startHostWork()
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    if (!m_backend)
+        return {};
+    flushDraws();
+    return m_backend->StartHostWork();
+}
+
+// Keeps the pixels of a frame that did not go straight to a window. Without
+// waiting for the state, the debug history may miss the frame.
+void GS::recordHostPresentation(PresentationFrame frame, bool waitForState)
+{
     const bool presented = static_cast<bool>(frame);
     const bool hasHostFrame = presented && frame.mode == GSPresentationMode::HostPixels;
     const uint32_t displayFbp = frame.displayFbp;
@@ -589,8 +661,6 @@ void GS::latchHostPresentationFrame()
         m_hostPresentationUsedPreferred = usedPreferred;
         m_hasHostPresentationFrame = hasHostFrame;
     }
-    ticket.reset();
-    backendLock.unlock();
 
     if (hasHostFrame)
     {
@@ -599,8 +669,11 @@ void GS::latchHostPresentationFrame()
 
     if (presented)
     {
-        std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
-        recordPresentDebugEventUnlocked(displayFbp, sourceFbp, width, height, usedPreferred);
+        std::unique_lock<std::recursive_mutex> lock(m_stateMutex, std::defer_lock);
+        if (waitForState)
+            lock.lock();
+        if (lock || lock.try_lock())
+            recordPresentDebugEventUnlocked(displayFbp, sourceFbp, width, height, usedPreferred);
     }
 }
 
@@ -793,7 +866,12 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 
     if (tryProcessNativeImageUploadPacket(data, sizeBytes))
         return;
+    decodeGIFPacket(data, sizeBytes);
+    flushDraws();
+}
 
+void GS::decodeGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+{
     PS2_IF_AGRESSIVE_LOGS({
         const uint32_t packetIndex = s_debugGifPacketCount.fetch_add(1, std::memory_order_relaxed);
         if (packetIndex < 48u)
@@ -892,6 +970,10 @@ bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     if (!validatePackedGifPacket(data, sizeBytes))
         return false;
 
+    // Not before: a refused packet comes back as an ordinary PATH3 transfer.
+    if (m_graphicsTap)
+        m_graphicsTap->path3Packet(data, sizeBytes);
+
     const bool processed = visitPackedGifPacket(data, sizeBytes, [&](const PackedGifPacketTag &tag)
                                                 {
         m_curQ = 1.0f;
@@ -915,6 +997,7 @@ bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
         }
 
         return true; });
+    flushDraws();
 
     if (!processed)
         return false;
@@ -1218,11 +1301,45 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
 void GS::writeRegister(uint8_t regAddr, uint64_t value)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    if (m_graphicsTap)
+        m_graphicsTap->gsRegister(regAddr, value);
     writeRegisterUnlocked(regAddr, value);
+    flushDraws();
+}
+
+// Registers a primitive's state is not made from. Any other makes the next
+// primitive look at its state again.
+static bool leavesDrawStateAlone(uint8_t regAddr)
+{
+    switch (regAddr)
+    {
+    case GS_REG_RGBAQ:
+    case GS_REG_ST:
+    case GS_REG_UV:
+    case GS_REG_XYZF2:
+    case GS_REG_XYZ2:
+    case GS_REG_XYZF3:
+    case GS_REG_XYZ3:
+    case GS_REG_FOG:
+    case GS_REG_TEXFLUSH:
+    case GS_REG_BITBLTBUF:
+    case GS_REG_TRXPOS:
+    case GS_REG_TRXREG:
+    case GS_REG_TRXDIR:
+    case GS_REG_HWREG:
+    case GS_REG_SIGNAL:
+    case GS_REG_FINISH:
+    case GS_REG_LABEL:
+        return true;
+    default:
+        return false;
+    }
 }
 
 void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
 {
+    m_drawStateStale = m_drawStateStale || !leavesDrawStateAlone(regAddr);
+
     const bool interestingReg =
         regAddr == GS_REG_PRIM ||
         regAddr == GS_REG_RGBAQ ||
@@ -1545,6 +1662,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
             command.trxpos = m_trxpos;
             command.trxreg = m_trxreg;
             command.direction = m_trxdir;
+            flushDraws();
             m_backend->BeginTransfer(command);
         }
         recordTransferDebugEventUnlocked();
@@ -1567,7 +1685,10 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
         break;
     case GS_REG_TEXFLUSH:
         if (m_backend)
+        {
+            flushDraws();
             m_backend->TextureFlush();
+        }
         break;
     case GS_REG_SCANMSK:
         m_scanmsk = value;
@@ -1630,11 +1751,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     }
     case GS_REG_FINISH:
     {
-        if (m_backend)
-        {
-            m_backend->Flush();
-            m_backend->Sync(GSSyncReason::Finish);
-        }
+        startHostWork();
         if (m_privRegs)
             m_privRegs->csr.fetch_or(0x2);
         break;
@@ -1726,11 +1843,9 @@ void GS::vertexKick(bool drawing)
     if (m_vtxCount < needed)
         return;
 
-    if (drawing && m_backend)
+    if (drawing && m_drawing && m_backend)
     {
-        GSPrimitiveBatch batch = buildDrawBatch(needed);
-        updatePreferredDisplaySourceForDraw(batch);
-        m_backend->Submit(batch);
+        drawPrimitive(static_cast<uint32_t>(needed));
         recordDrawDebugEventUnlocked(needed);
     }
 
@@ -1761,8 +1876,41 @@ void GS::vertexKick(bool drawing)
     }
 }
 
+void GS::drawPrimitive(uint32_t vertexCount)
+{
+    if (m_drawStateStale)
+    {
+        m_drawStateStale = false;
+        const GSDrawState state = buildDrawState();
+        if (!(state == m_drawState))
+        {
+            flushDraws();
+            m_drawState = state;
+        }
+    }
+    if ((m_runPrimitives + 1u) * vertexCount > kMaxRunVertices)
+        flushDraws();
+    // Only a sprite's corners matter to this; otherwise it follows the state.
+    if (m_runPrimitives == 0u || m_drawState.prim.type == GS_PRIM_SPRITE)
+        updatePreferredDisplaySourceForDraw();
+    std::copy_n(m_vtxQueue, vertexCount, m_runVertices.data() + m_runPrimitives * vertexCount);
+    m_runVerticesPerPrimitive = vertexCount;
+    ++m_runPrimitives;
+}
+
+void GS::flushDraws()
+{
+    if (m_runPrimitives == 0u)
+        return;
+    const GSPrimitiveRun run{&m_drawState, m_runVertices.data(), m_runPrimitives, m_runVerticesPerPrimitive};
+    m_runPrimitives = 0u;
+    if (m_backend)
+        m_backend->SubmitRun(run);
+}
+
 void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
 {
+    flushDraws();
     if (m_backend)
         m_backend->UploadImage(data, sizeBytes);
 }
@@ -1828,44 +1976,42 @@ void GS::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_
         m_backend->WriteVram(psm, base, bw, x, y, value);
 }
 
-GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const
+GSDrawState GS::buildDrawState() const
 {
-    GSPrimitiveBatch batch{};
-    batch.vertexCount = static_cast<uint8_t>(std::min(vertexCount, 3));
-    for (int i = 0; i < batch.vertexCount; ++i)
-        batch.vertices[static_cast<size_t>(i)] = m_vtxQueue[i];
-    batch.state.context = m_ctx[m_prim.ctxt ? 1 : 0];
-    batch.state.prim = m_prim;
-    batch.state.texa = m_texa;
-    batch.state.texclut = m_texclut;
-    batch.state.pabe = m_pabe;
-    batch.state.scanmsk = m_scanmsk;
-    batch.state.dimx = m_dimx;
-    batch.state.dthe = m_dthe;
-    batch.state.colclamp = m_colclamp;
-    batch.state.fogR = m_fogR;
-    batch.state.fogG = m_fogG;
-    batch.state.fogB = m_fogB;
-    batch.state.textureWidth = static_cast<uint16_t>(1u << std::min<uint32_t>(batch.state.context.tex0.tw, 10u));
-    batch.state.textureHeight = static_cast<uint16_t>(1u << std::min<uint32_t>(batch.state.context.tex0.th, 10u));
-    const uint64_t tex1 = batch.state.context.tex1;
+    GSDrawState state{};
+    state.context = m_ctx[m_prim.ctxt ? 1 : 0];
+    state.prim = m_prim;
+    state.texa = m_texa;
+    state.texclut = m_texclut;
+    state.pabe = m_pabe;
+    state.scanmsk = m_scanmsk;
+    state.dimx = m_dimx;
+    state.dthe = m_dthe;
+    state.colclamp = m_colclamp;
+    state.fogR = m_fogR;
+    state.fogG = m_fogG;
+    state.fogB = m_fogB;
+    state.textureWidth = static_cast<uint16_t>(1u << std::min<uint32_t>(state.context.tex0.tw, 10u));
+    state.textureHeight = static_cast<uint16_t>(1u << std::min<uint32_t>(state.context.tex0.th, 10u));
+    const uint64_t tex1 = state.context.tex1;
     const uint8_t mmag = static_cast<uint8_t>((tex1 >> 5u) & 0x1u);
     const uint8_t mmin = static_cast<uint8_t>((tex1 >> 6u) & 0x7u);
-    batch.state.linearFilter = mmag != 0u || mmin == 1u || (mmin & 0x4u) != 0u;
-    return batch;
+    state.linearFilter = mmag != 0u || mmin == 1u || (mmin & 0x4u) != 0u;
+    return state;
 }
 
-void GS::updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch)
+// For the primitive in the vertex queue, drawn in m_drawState.
+void GS::updatePreferredDisplaySourceForDraw()
 {
-    const GSDrawState &state = batch.state;
+    const GSDrawState &state = m_drawState;
     const GSContext &ctx = state.context;
     if (m_hasPreferredDisplaySource && ctx.frame.fbp == m_preferredDisplayDestFbp)
         m_hasPreferredDisplaySource = false;
-    if (state.prim.type != GS_PRIM_SPRITE || batch.vertexCount < 2u)
+    if (state.prim.type != GS_PRIM_SPRITE)
         return;
 
-    const GSVertex &v0 = batch.vertices[0];
-    const GSVertex &v1 = batch.vertices[1];
+    const GSVertex &v0 = m_vtxQueue[0];
+    const GSVertex &v1 = m_vtxQueue[1];
     int x0 = static_cast<int>(v0.x) - (ctx.xyoffset.ofx >> 4);
     int y0 = static_cast<int>(v0.y) - (ctx.xyoffset.ofy >> 4);
     int x1 = static_cast<int>(v1.x) - (ctx.xyoffset.ofx >> 4);

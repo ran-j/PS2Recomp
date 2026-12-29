@@ -5,9 +5,12 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -303,6 +306,75 @@ int main() {
             const auto real = fixture.clock.time - paced;
             t.IsTrue(real > 9 * period && real < 10 * period + 1ms,
                      "back at real time, with no debt from the unpaced run");
+        });
+        tc.Run("the last VBlank is told in wall time, as it was due", [](TestCase &t) {
+            Fixture fixture;
+            t.IsTrue(fixture.initialize(), "fixture initializes");
+            uint64_t field = 0;
+            const auto next = [&](Clock::duration late) {
+                const auto due = EeSchedulerPacingTestAccess::deadlines(fixture.scheduler).back().host;
+                const auto left = due - EeSchedulerPacingTestAccess::now(fixture.scheduler);
+                fixture.clock.time += left + late;
+                EeSchedulerPacingTestAccess::cycle(fixture.scheduler, ++field * periodCycles);
+                EeSchedulerPacingTestAccess::pump(fixture.scheduler);
+                return fixture.scheduler.lastVBlank();
+            };
+            const auto epoch = fixture.clock.time;
+            auto vblank = next(0us);
+            t.IsTrue(vblank.tick == 1 && vblank.due == epoch + period && vblank.field == period, "a guest on time");
+            vblank = next(5ms);
+            t.IsTrue(vblank.tick == 2 && vblank.due == epoch + 2 * period, "one that got to it late");
+            const auto before = fixture.clock.time;
+            fixture.scheduler.setHostPaused(true);
+            t.IsTrue(fixture.scheduler.lastVBlank().field == 0us, "no field passes while paused");
+            fixture.clock.time += 10s;
+            fixture.scheduler.setHostPaused(false);
+            vblank = fixture.scheduler.lastVBlank();
+            t.IsTrue(vblank.tick == 2 && vblank.due == epoch + 2 * period + (fixture.clock.time - before),
+                     "a pause moves what came before it along");
+            fixture.scheduler.setHostSpeed(2.0);
+            t.IsTrue(fixture.scheduler.lastVBlank().field == Clock::duration(period) / 2,
+                     "a field is shorter at double speed");
+            fixture.scheduler.setHostSpeed(0.0);
+            t.IsTrue(fixture.scheduler.lastVBlank().field == 0us, "and has no length when unpaced");
+        });
+    });
+    // On the real clock, so without a bound on how late a busy machine may be.
+    MiniTest::Case("PreciseWait", [](TestCase &tc) {
+        tc.Run("never ends early, and learns how long to stay awake", [](TestCase &t) {
+            PreciseWait wait;
+            std::mutex mutex;
+            std::condition_variable cv;
+            std::unique_lock lock(mutex);
+            for (const auto length : {0us, 30us, 700us, 5000us, 16667us}) {
+                const auto deadline = Clock::now() + length;
+                t.IsTrue(!wait.until(cv, lock, deadline, [] { return false; }), "it ran out");
+                t.IsTrue(Clock::now() >= deadline, "not before its time");
+                t.IsTrue(lock.owns_lock(), "and has the lock again");
+                t.IsTrue(wait.awake() >= 100us && wait.awake() <= 2ms, "without burning more than two milliseconds");
+            }
+        });
+        tc.Run("ends when what it waits for happens", [](TestCase &t) {
+            PreciseWait wait;
+            std::mutex mutex;
+            std::condition_variable cv;
+            bool ready = false;
+            for (const auto deadline : {Clock::now() + 60s, Clock::time_point::max()}) {
+                ready = false;
+                std::thread other([&] {
+                    std::this_thread::sleep_for(2ms);
+                    std::lock_guard guard(mutex);
+                    ready = true;
+                    cv.notify_all();
+                });
+                std::unique_lock lock(mutex);
+                t.IsTrue(wait.until(cv, lock, deadline, [&] { return ready; }), "it happened");
+                lock.unlock();
+                other.join();
+                t.IsTrue(Clock::now() < deadline, "long before the deadline");
+            }
+            std::unique_lock lock(mutex);
+            t.IsTrue(wait.until(cv, lock, Clock::now() - 1s, [&] { return ready; }), "what is there needs no wait");
         });
     });
     return MiniTest::Run();

@@ -22,6 +22,7 @@
 #include <cstring>
 #include <exception>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace ps2recomp;
@@ -307,6 +308,89 @@ namespace
         gMpegStreamCallbackCount.fetch_add(1u, std::memory_order_acq_rel);
         ctx->pc = 0u;
         runtime->requestStop();
+    }
+
+    // A movie player: a ring of the stream, and room for a few packets of audio.
+    constexpr uint32_t kMpegPlayerDemuxPc = 0x00125200u;
+    constexpr uint32_t kMpegPlayerResumePc = 0x00125210u;
+    constexpr uint32_t kMpegPlayerAudioPc = 0x00125220u;
+    constexpr uint32_t kMpegPlayerVideoPc = 0x00125230u;
+    constexpr uint32_t kMpegPlayerHandle = 0x00123000u;
+    constexpr uint32_t kMpegPlayerRing = 0x00140000u;
+
+    struct MpegPlayer
+    {
+        uint32_t ringSize = 0u;
+        uint32_t read = 0u;
+        uint32_t count = 0u;
+        uint32_t late = 0u;  // bytes that come after the second step
+        uint32_t room = 0u;  // packets of audio
+        bool playsAudio = true;
+        uint32_t videoPackets = 0u;
+        std::vector<uint32_t> offered;
+        std::vector<uint32_t> taken;
+        std::vector<uint32_t> steps; // what each call consumed, if anything
+    };
+    MpegPlayer gMpegPlayer;
+
+    void testMpegPlayerDemux(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        setRegU32(*ctx, 4, kMpegPlayerHandle);
+        setRegU32(*ctx, 5, kMpegPlayerRing + gMpegPlayer.read);
+        setRegU32(*ctx, 6, gMpegPlayer.count);
+        setRegU32(*ctx, 7, kMpegPlayerRing);
+        setRegU32(*ctx, 8, gMpegPlayer.ringSize);
+        ctx->pc = kMpegPlayerResumePc;
+        ps2_stubs::sceMpegDemuxPssRing(rdram, ctx, runtime);
+    }
+
+    void testMpegPlayerResume(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        MpegPlayer &player = gMpegPlayer;
+        const uint32_t consumed = ::getRegU32(ctx, 2);
+        const bool sane = consumed <= player.count;
+        if (consumed != 0u && sane)
+        {
+            player.steps.push_back(consumed);
+            player.read = (player.read + consumed) % player.ringSize;
+            player.count -= consumed;
+            if (player.steps.size() == 2u)
+            {
+                player.count += std::exchange(player.late, 0u);
+            }
+        }
+        if (player.playsAudio)
+        {
+            player.room = 2u;
+        }
+        const bool done = player.count == 0u || !sane;
+        ctx->pc = done ? 0u : kMpegPlayerDemuxPc;
+        if (done)
+        {
+            runtime->requestStop();
+        }
+    }
+
+    void testMpegPlayerAudio(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
+    {
+        uint32_t address = 0u;
+        std::memcpy(&address, rdram + ::getRegU32(ctx, 5) + 0x08u, sizeof(address));
+        gMpegPlayer.offered.push_back(address);
+        const bool fits = gMpegPlayer.room != 0u;
+        if (fits)
+        {
+            --gMpegPlayer.room;
+            gMpegPlayer.taken.push_back(address);
+        }
+        setRegU32(*ctx, 2, fits ? 1u : 0u);
+        ctx->pc = 0u;
+    }
+
+    void testMpegPlayerVideo(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    {
+        ++gMpegPlayer.videoPackets;
+        setRegU32(*ctx, 2, 0u);
+        ctx->pc = 0u;
     }
 
 }
@@ -740,6 +824,99 @@ void register_ps2_runtime_expansion_tests()
                      "new MPEG create should allow callbacks for the next stream");
 
             runtime.requestStop();
+        });
+
+        // A game without room returns 0 from its audio callback. libmpeg then
+        // leaves the packet where it is and returns what came before it.
+        const auto playMovie = [](MpegPlayer player, uint32_t start, const std::vector<uint8_t> &stream)
+        {
+            PS2Runtime runtime;
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+            ps2_stubs::resetMpegStubState();
+            ps2_stubs::notifyMpegCdStreamStart();
+            runtime.registerFunction(kMpegPlayerDemuxPc, testMpegPlayerDemux);
+            runtime.registerFunction(kMpegPlayerResumePc, testMpegPlayerResume);
+            runtime.registerFunction(kMpegPlayerAudioPc, testMpegPlayerAudio);
+            runtime.registerFunction(kMpegPlayerVideoPc, testMpegPlayerVideo);
+            for (const auto &[type, entry] : {std::pair{0u, kMpegPlayerVideoPc}, {2u, kMpegPlayerAudioPc}})
+            {
+                R5900Context addCtx{};
+                setRegU32(addCtx, 4, kMpegPlayerHandle);
+                setRegU32(addCtx, 5, type);
+                setRegU32(addCtx, 7, entry);
+                ps2_stubs::sceMpegAddStrCallback(rdram.data(), &addCtx, &runtime);
+            }
+            for (size_t i = 0; i < stream.size(); ++i)
+            {
+                rdram[kMpegPlayerRing + (start + i) % player.ringSize] = stream[i];
+            }
+            player.read = start;
+            player.count = static_cast<uint32_t>(stream.size()) - player.late;
+            gMpegPlayer = std::move(player);
+
+            R5900Context mainContext{};
+            mainContext.pc = kMpegPlayerDemuxPc;
+            runtime.eeScheduler().reset(rdram.data(), mainContext);
+            runtime.eeScheduler().run();
+            runtime.requestStop();
+            ps2_stubs::resetMpegStubState();
+            return std::move(gMpegPlayer);
+        };
+        const auto addPacket = [](std::vector<uint8_t> &stream, uint8_t streamId, uint32_t payload)
+        {
+            const auto address = static_cast<uint32_t>(stream.size());
+            const uint32_t length = payload + 3u;
+            const std::vector<uint8_t> header = {0x00u, 0x00u, 0x01u, streamId, static_cast<uint8_t>(length >> 8u),
+                                                 static_cast<uint8_t>(length), 0x80u, 0x00u, 0x00u};
+            stream.insert(stream.end(), header.begin(), header.end());
+            stream.insert(stream.end(), payload, 0xFFu);
+            return address;
+        };
+
+        tc.Run("sceMpegDemuxPssRing leaves audio the game refuses in its ring", [=](TestCase &t)
+        {
+            std::vector<uint8_t> stream;
+            addPacket(stream, 0xE0u, 300u);
+            std::vector<uint32_t> audio;
+            audio.push_back(addPacket(stream, 0xBDu, 101u));
+            audio.push_back(addPacket(stream, 0xBDu, 77u));
+            addPacket(stream, 0xE0u, 200u);
+            audio.push_back(addPacket(stream, 0xBDu, 131u)); // no room for it at first
+            audio.push_back(addPacket(stream, 0xBDu, 99u));  // half of it comes later
+
+            MpegPlayer player;
+            player.ringSize = 2048u;
+            player.late = 50u;
+            player.room = 2u;
+            const uint32_t start = player.ringSize - audio[2] - 60u; // the ring ends inside the third
+            const MpegPlayer result = playMovie(player, start, stream);
+
+            const auto at = [&](size_t packet)
+            {
+                return kMpegPlayerRing + (start + audio[packet] + 9u) % player.ringSize;
+            };
+            const std::vector<uint32_t> once = {at(0), at(1), at(2), at(3)};
+            const std::vector<uint32_t> asked = {at(0), at(1), at(2), at(2), at(3)};
+            t.IsTrue(result.taken == once, "every packet of audio should arrive once and in order");
+            t.IsTrue(result.offered == asked, "only the refused packet should be offered again");
+            const std::vector<uint32_t> steps = {audio[2], audio[3] - audio[2],
+                                                 static_cast<uint32_t>(stream.size()) - audio[3]};
+            t.IsTrue(result.steps == steps, "a call should end in front of audio that is refused or incomplete");
+            t.Equals(result.videoPackets, 2u, "video should arrive once, whatever its callback returns");
+        });
+
+        tc.Run("a movie goes on for a game that never plays its audio", [=](TestCase &t)
+        {
+            std::vector<uint8_t> stream;
+            addPacket(stream, 0xBDu, 100u);
+            addPacket(stream, 0xE0u, 300u);
+            MpegPlayer player;
+            player.ringSize = 2048u;
+            player.playsAudio = false;
+            const MpegPlayer result = playMovie(player, 0u, stream);
+            t.Equals(result.count, 0u, "the whole stream should have been consumed");
+            t.IsTrue(result.taken.empty() && result.offered.size() > 1u, "the audio should have been offered for a while");
+            t.Equals(result.videoPackets, 1u, "the video after it should have arrived");
         });
 
         tc.Run("sceMpegGetPicture blocks as a typed scheduler wait and resumes on EOF", [](TestCase &t)

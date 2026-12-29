@@ -53,18 +53,31 @@ VU1Interpreter::VU1Interpreter(Unit unit)
 {
     const char *execution = std::getenv("PS2_VU_EXECUTION");
     m_useCompiledExecution = execution == nullptr || std::strcmp(execution, "interpreter") != 0;
+    m_useScheduledExecution = execution == nullptr || std::strcmp(execution, "tracked") != 0;
     reset();
+    ps2_vu_program::forgetRoutines();
 }
 
 void VU1Interpreter::resetScheduler()
 {
-    m_flagPipeline = {};
-    m_fdiv = {};
-    m_efu = {};
-    m_storePipeline = {};
-    m_vfWritePipeline = {};
-    m_viWritePipeline = {};
-    m_accWritePipeline = {};
+    // A scheduled program leaves these alone unless the interpreter has to finish it.
+    if (m_schedulerUsed)
+    {
+        m_flagPipeline = {};
+        m_fdiv = {};
+        m_efu = {};
+        m_storePipeline = {};
+        m_vfWritePipeline = {};
+        m_viWritePipeline = {};
+        m_accWritePipeline = {};
+        m_vfReady = {};
+        m_viReady = {};
+        m_accReady = {};
+        m_vfLatestWrite = {};
+        m_viLatestWrite = {};
+        m_accLatestWrite = {};
+        m_schedulerUsed = false;
+    }
     m_activeFlags = m_activeStores = m_activeVfWrites = m_activeViWrites = m_activeAccWrites = 0u;
     // Reset the PATH1 transfer state but not its 64 KiB packet buffer: every
     // byte is copied in before it is read or submitted, and clearing it here
@@ -77,12 +90,6 @@ void VU1Interpreter::resetScheduler()
     m_xgkick.issueCycle = 0;
     m_xgkick.active = false;
     m_xgkick.currentTagEop = false;
-    m_vfReady = {};
-    m_viReady = {};
-    m_accReady = {};
-    m_vfLatestWrite = {};
-    m_viLatestWrite = {};
-    m_accLatestWrite = {};
     m_nextWriteSequence = 0;
     m_efuResourceReady = 0;
     m_workingClip = m_state.clip;
@@ -406,16 +413,23 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         rebuildDecodedCodeCache(vuCode, codeSize, memory,
             m_unit == Unit::VU1 ? memory->getVU1CodeGeneration() : memory->getVU0CodeGeneration());
     commitReadyPipelines();
-    // A drained VU1 at the entry of a compiled program runs it whole.
-    if (trackedCode && m_unit == Unit::VU1 && m_useCompiledExecution &&
-        budgetEnd - m_cycle >= ps2_vu_program::kMinimumBudget && ps2_vu_program::Access::drained(*this))
+    // A drained unit at the entry of a compiled program runs it whole.
+    if (trackedCode && budgetEnd - m_cycle >= ps2_vu_program::kMinimumBudget &&
+        ps2_vu_program::Access::drained(*this))
     {
-        const uint64_t generation = memory->getVU1CodeGeneration();
-        if (const auto routine = ps2_vu_program::find(vuCode, codeSize, m_state.pc, generation))
-            programEnded = ps2_vu_program::run(*this, vuCode, codeSize, budgetEnd, routine);
-        else
+        const auto *const entry = ps2_vu_program::find(vuCode, codeSize, m_state.pc,
+                                                       ps2_vu_program::Access::codeGeneration(*this));
+        if (!entry)
             ps2_vu_program::recordMissing(vuCode, codeSize, m_state.pc);
+        else if (m_useScheduledExecution && ps2_vu_program::canSchedule(*this, vuCode, budgetEnd, *entry))
+            programEnded = ps2_vu_program::runScheduled(*this, vuCode, codeSize, budgetEnd, *entry);
+        else
+        {
+            m_schedulerUsed = true;
+            programEnded = ps2_vu_program::run(*this, vuCode, codeSize, budgetEnd, entry->run);
+        }
     }
+    m_schedulerUsed |= !programEnded;
     while (!programEnded && m_cycle < budgetEnd && !m_stopRequested)
     {
         // advanceOneCycle already committed this boundary, including stalls.

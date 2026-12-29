@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -23,4 +24,10 @@ namespace ps2_native_iop
     // Called by the runtime; the stream starts with the first native module.
     void startAudio(PS2Runtime &runtime);
     void stopAudio();
+    // Called once per guest field. Without an audio device, or with
+    // PS2X_AUDIO_CLOCK=guest, this is what runs the IOP: silently, but in step
+    // with the guest, so a run repeats exactly and unpaced ones go fast.
+    void advanceField();
+    // The clock sound plays by: the host's, or those fields.
+    std::chrono::steady_clock::time_point playbackTime();
 }

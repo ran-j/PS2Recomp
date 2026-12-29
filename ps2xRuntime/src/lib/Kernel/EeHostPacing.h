@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/precise_wait.h"
+
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -38,8 +40,10 @@ inline Clock::time_point now() {
 template <typename Predicate>
 bool waitUntil(std::condition_variable &cv, std::unique_lock<std::mutex> &lock,
                Clock::time_point deadline, Predicate predicate) {
-    if (!clockHooks)
-        return cv.wait_until(lock, deadline, predicate);
+    if (!clockHooks) {
+        static thread_local PreciseWait wait;
+        return wait.until(cv, lock, deadline, predicate);
+    }
     if (predicate())
         return true;
     clockHooks->waitUntil(clockHooks->context, deadline);

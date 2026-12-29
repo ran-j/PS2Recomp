@@ -68,7 +68,11 @@ public:
     const VU1State &state() const { return m_state; }
 
     void setCompiledExecutionEnabled(bool enabled) { m_useCompiledExecution = enabled; }
+    // Compiled programs whose timing was settled at build time. They take a
+    // PATH1 packet late, so a GIF callback must not change microcode or VU1 state.
+    void setScheduledExecutionEnabled(bool enabled) { m_useScheduledExecution = enabled; }
     uint64_t compiledPairsExecuted() const { return m_compiledPairsExecuted; }
+    uint64_t scheduledPairsExecuted() const { return m_scheduledPairsExecuted; }
     uint64_t interpretedPairsExecuted() const { return m_interpretedPairsExecuted; }
 
 private:
@@ -215,7 +219,10 @@ private:
     using CompiledBlock = bool (*)(VU1Interpreter &, uint64_t);
     std::array<CompiledBlock, kMaxDecodedPairs> m_compiledCodeCache{};
     bool m_useCompiledExecution = true;
-    uint64_t m_compiledPairsExecuted = 0;
+    bool m_useScheduledExecution = true;
+    bool m_schedulerUsed = true; // the pipeline records below hold something
+    uint64_t m_compiledPairsExecuted = 0; // scheduled ones included
+    uint64_t m_scheduledPairsExecuted = 0;
     uint64_t m_interpretedPairsExecuted = 0;
 
     Unit m_unit;

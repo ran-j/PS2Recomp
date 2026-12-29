@@ -44,6 +44,9 @@ namespace ps2x::iop
 
         // Fill interleaved 48 kHz stereo frames, running the IOP in step.
         void render(int16_t *frames, uint32_t count);
+        // The same without an audio thread: only this call moves the IOP's
+        // clock, so an RPC never waits for another thread to render.
+        void renderOffline(int16_t *frames, uint32_t count);
         bool active() const;
 
     private:

@@ -61,6 +61,8 @@ namespace ps2_vu_detail {
 using ps2_vu_detail::laneForComponent;
 using ps2_vu_detail::allocatePipelineEntry;
 using ps2_vu_detail::allocateScheduledEntry;
+using ps2_vu_detail::upper::multiplyAdd;
+using ps2_vu_detail::upper::multiplySubtract;
 
 constexpr void VU1Interpreter::addVfRead(InstructionUsage &usage, uint8_t reg, uint8_t lanes)
 {
@@ -268,9 +270,9 @@ PS2_VU_FORCE_INLINE bool VU1Interpreter::calculateFmacExactResult(uint32_t compo
         else if (op <= 0x07u)
             result = vs(component) - vt(op & 3u);
         else if (op <= 0x0Bu)
-            result = acc(component) + vs(component) * vt(op & 3u);
+            result = multiplyAdd(acc(component), vs(component), vt(op & 3u));
         else if (op <= 0x0Fu)
-            result = acc(component) - vs(component) * vt(op & 3u);
+            result = multiplySubtract(acc(component), vs(component), vt(op & 3u));
         else if (op >= 0x18u && op <= 0x1Bu)
             result = vs(component) * vt(op & 3u);
         else
@@ -287,31 +289,31 @@ PS2_VU_FORCE_INLINE bool VU1Interpreter::calculateFmacExactResult(uint32_t compo
                 result = vs(component) + q;
                 break;
             case 0x21u:
-                result = acc(component) + vs(component) * q;
+                result = multiplyAdd(acc(component), vs(component), q);
                 break;
             case 0x22u:
                 result = vs(component) + i;
                 break;
             case 0x23u:
-                result = acc(component) + vs(component) * i;
+                result = multiplyAdd(acc(component), vs(component), i);
                 break;
             case 0x24u:
                 result = vs(component) - q;
                 break;
             case 0x25u:
-                result = acc(component) - vs(component) * q;
+                result = multiplySubtract(acc(component), vs(component), q);
                 break;
             case 0x26u:
                 result = vs(component) - i;
                 break;
             case 0x27u:
-                result = acc(component) - vs(component) * i;
+                result = multiplySubtract(acc(component), vs(component), i);
                 break;
             case 0x28u:
                 result = vs(component) + vt(component);
                 break;
             case 0x29u:
-                result = acc(component) + vs(component) * vt(component);
+                result = multiplyAdd(acc(component), vs(component), vt(component));
                 break;
             case 0x2Au:
                 result = vs(component) * vt(component);
@@ -320,7 +322,7 @@ PS2_VU_FORCE_INLINE bool VU1Interpreter::calculateFmacExactResult(uint32_t compo
                 result = vs(component) - vt(component);
                 break;
             case 0x2Du:
-                result = acc(component) - vs(component) * vt(component);
+                result = multiplySubtract(acc(component), vs(component), vt(component));
                 break;
             case 0x2Eu:
             {
@@ -328,7 +330,7 @@ PS2_VU_FORCE_INLINE bool VU1Interpreter::calculateFmacExactResult(uint32_t compo
                 static constexpr uint8_t right[4] = {2u, 0u, 1u, 3u};
                 result = component == 3u
                              ? 0.0L
-                             : acc(component) - vs(left[component]) * vt(right[component]);
+                             : multiplySubtract(acc(component), vs(left[component]), vt(right[component]));
                 break;
             }
             default:
@@ -343,9 +345,9 @@ PS2_VU_FORCE_INLINE bool VU1Interpreter::calculateFmacExactResult(uint32_t compo
     else if (special <= 0x07u)
         result = vs(component) - vt(special & 3u);
     else if (special <= 0x0Bu)
-        result = acc(component) + vs(component) * vt(special & 3u);
+        result = multiplyAdd(acc(component), vs(component), vt(special & 3u));
     else if (special <= 0x0Fu)
-        result = acc(component) - vs(component) * vt(special & 3u);
+        result = multiplySubtract(acc(component), vs(component), vt(special & 3u));
     else if (special >= 0x18u && special <= 0x1Bu)
         result = vs(component) * vt(special & 3u);
     else
@@ -362,31 +364,31 @@ PS2_VU_FORCE_INLINE bool VU1Interpreter::calculateFmacExactResult(uint32_t compo
             result = vs(component) + q;
             break;
         case 0x21u:
-            result = acc(component) + vs(component) * q;
+            result = multiplyAdd(acc(component), vs(component), q);
             break;
         case 0x22u:
             result = vs(component) + i;
             break;
         case 0x23u:
-            result = acc(component) + vs(component) * i;
+            result = multiplyAdd(acc(component), vs(component), i);
             break;
         case 0x24u:
             result = vs(component) - q;
             break;
         case 0x25u:
-            result = acc(component) - vs(component) * q;
+            result = multiplySubtract(acc(component), vs(component), q);
             break;
         case 0x26u:
             result = vs(component) - i;
             break;
         case 0x27u:
-            result = acc(component) - vs(component) * i;
+            result = multiplySubtract(acc(component), vs(component), i);
             break;
         case 0x28u:
             result = vs(component) + vt(component);
             break;
         case 0x29u:
-            result = acc(component) + vs(component) * vt(component);
+            result = multiplyAdd(acc(component), vs(component), vt(component));
             break;
         case 0x2Au:
             result = vs(component) * vt(component);
@@ -395,7 +397,7 @@ PS2_VU_FORCE_INLINE bool VU1Interpreter::calculateFmacExactResult(uint32_t compo
             result = vs(component) - vt(component);
             break;
         case 0x2Du:
-            result = acc(component) - vs(component) * vt(component);
+            result = multiplySubtract(acc(component), vs(component), vt(component));
             break;
         case 0x2Eu:
         {

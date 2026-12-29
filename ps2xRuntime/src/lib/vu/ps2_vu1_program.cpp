@@ -1,4 +1,4 @@
-#include "ps2_vu1_program.h"
+#include "ps2_vu1_scheduled.h"
 
 #include <algorithm>
 #include <array>
@@ -14,6 +14,7 @@
 #include <set>
 #include <string>
 #include <utility>
+#include <vector>
 
 #ifdef PS2X_VU_PROGRAM_EXTERN_INCLUDE
 #include PS2X_VU_PROGRAM_EXTERN_INCLUDE
@@ -23,16 +24,24 @@ namespace ps2_vu_program
 {
 namespace
 {
+#if PS2_VU_SCHEDULED
+#define PS2_VU_SCHEDULED_ENTRY(routine, margin) &generated::routine, generated::routine##_entries, margin
+#else
+#define PS2_VU_SCHEDULED_ENTRY(routine, margin) nullptr, nullptr, 0u
+#endif
+
 // Sorted by entry PC; the last element only terminates the table.
 const Entry kEntries[] = {
 #ifdef PS2X_VU_PROGRAM_INCLUDE
 #include PS2X_VU_PROGRAM_INCLUDE
 #endif
-    {0xFFFFFFFFu, 0u, nullptr, nullptr, nullptr},
+    {0xFFFFFFFFu, 0u, nullptr, nullptr, false, nullptr, nullptr, nullptr, 0u},
 };
 
 bool matches(const Entry &entry, const uint8_t *code, uint32_t codeSize)
 {
+    if (codeSize != PS2_VU1_CODE_SIZE && !entry.eitherUnit)
+        return false;
     for (uint32_t index = 0; index < entry.footprintPairs; ++index)
     {
         const uint32_t offset = static_cast<uint32_t>(entry.footprint[index]) * 8u;
@@ -51,29 +60,33 @@ struct CacheSlot
     const uint8_t *code = nullptr;
     uint64_t generation = 0u;
     uint64_t epoch = 0u;
-    Routine run = nullptr;
+    const Entry *entry = nullptr;
     bool valid = false;
 };
 
 std::atomic<uint64_t> g_epoch{0u};
 }
 
+const bool kScheduledSupported = PS2_VU_SCHEDULED != 0;
+
 void forgetRoutines()
 {
     g_epoch.fetch_add(1u, std::memory_order_relaxed);
 }
 
-Routine find(const uint8_t *code, uint32_t codeSize, uint32_t pc, uint64_t generation)
+const Entry *find(const uint8_t *code, uint32_t codeSize, uint32_t pc, uint64_t generation)
 {
     // Microcode changes far less often than routines are entered, so each
-    // answer stands until the code generation moves on.
-    thread_local std::array<CacheSlot, 2048> cache{};
-    CacheSlot &slot = cache[(pc / 8u) & 2047u];
+    // answer stands until the code generation moves on. VU0 has its own.
+    constexpr uint32_t kVu1Pairs = PS2_VU1_CODE_SIZE / 8u, kVu0Pairs = PS2_VU0_CODE_SIZE / 8u;
+    thread_local std::array<CacheSlot, kVu1Pairs + kVu0Pairs> cache{};
+    CacheSlot &slot = codeSize == PS2_VU0_CODE_SIZE ? cache[kVu1Pairs + pc / 8u % kVu0Pairs]
+                                                    : cache[pc / 8u % kVu1Pairs];
     const uint64_t epoch = g_epoch.load(std::memory_order_relaxed);
     if (slot.valid && slot.code == code && slot.generation == generation && slot.epoch == epoch)
-        return slot.run;
+        return slot.entry;
 
-    Routine routine = nullptr;
+    const Entry *found = nullptr;
     const Entry *const begin = std::begin(kEntries);
     const Entry *const end = std::end(kEntries) - 1;
     const Entry *entry = std::lower_bound(begin, end, pc,
@@ -82,12 +95,12 @@ Routine find(const uint8_t *code, uint32_t codeSize, uint32_t pc, uint64_t gener
     {
         if (matches(*entry, code, codeSize))
         {
-            routine = entry->run;
+            found = entry;
             break;
         }
     }
-    slot = {code, generation, epoch, routine, true};
-    return routine;
+    slot = {code, generation, epoch, found, true};
+    return found;
 }
 
 namespace
@@ -127,7 +140,12 @@ void recordMissing(const uint8_t *code, uint32_t codeSize, uint32_t pc)
     std::error_code error;
     std::filesystem::create_directories(root, error);
     if (!std::filesystem::exists(image, error))
-        std::ofstream(image, std::ios::binary).write(reinterpret_cast<const char *>(code), codeSize);
+    {
+        // Always as large as VU1's.
+        std::vector<char> whole(code, code + codeSize);
+        whole.resize(PS2_VU1_CODE_SIZE);
+        std::ofstream(image, std::ios::binary).write(whole.data(), PS2_VU1_CODE_SIZE);
+    }
     std::ofstream(root / "entries.txt", std::ios::app) << name << ' ' << std::hex << pc << '\n';
 }
 
@@ -456,13 +474,14 @@ bool run(VU1Interpreter &vu, const uint8_t *code, uint32_t codeSize, uint64_t bu
         const uint32_t pc = routine(program, budgetEnd);
         if (program.finished())
             return program.ended();
-        routine = find(code, codeSize, pc, program.generation());
-        if (!routine)
+        const Entry *const next = find(code, codeSize, pc, program.generation());
+        if (!next)
         {
             recordMissing(code, codeSize, pc);
             program.leave(pc);
             return false;
         }
+        routine = next->run;
     }
 }
 }

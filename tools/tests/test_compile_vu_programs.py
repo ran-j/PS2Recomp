@@ -27,10 +27,10 @@ def profile(directory, pairs, entries):
     (directory / "entries.txt").write_text("".join(f"test {index * 8:x}\n" for index in entries))
 
 
-def compile_profile(directory, shards=1, options=()):
+def compile_profile(directory, shards=1):
     output = directory / "out" / "vu_programs.inc"
     result = subprocess.run([sys.executable, str(SCRIPT), "--output", str(output), "--shards", str(shards),
-                             *options, str(directory)], capture_output=True, text=True)
+                             str(directory)], capture_output=True, text=True)
     return result, output
 
 
@@ -70,7 +70,8 @@ class CompileVuProgramsTests(unittest.TestCase):
             text, blocks = routines(output)
             self.assertEqual(sum(blocks), len(pairs))
             self.assertEqual(max(blocks), 127)
-            self.assertIn("goto b_007f;", text)
+            # The second block starts where the first was cut.
+            self.assertIn("return p.leave(0x03F8u);", text)
 
     def test_calls_and_constant_register_jumps_start_routines_of_their_own(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -126,6 +127,42 @@ class CompileVuProgramsTests(unittest.TestCase):
                 self.assertEqual(blocks, [2])
                 self.assertIn("return p.leave(0x0010u);", text)
 
+    def test_vu0_can_run_what_needs_nothing_only_vu1_has(self):
+        nop = (vu.LOWER_NOP, vu.UPPER_NOP)
+        end = [(vu.LOWER_NOP, vu.UPPER_NOP | vu.E_BIT), nop]
+
+        def either_unit(pairs, at=0):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                profile(root, [nop] * at + pairs, [at])
+                result, output = compile_profile(root)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                flags = re.findall(rf"^\{{0x{at * 8:04X}u, .*?, (true|false), ", output.read_text(), re.M)
+                self.assertEqual(len(flags), 1)
+                return flags[0] == "true"
+
+        def lower(word):
+            return word, vu.UPPER_NOP
+
+        store = vu.memory(0x01, 0xF, 0, 1, 0)
+        self.assertTrue(either_unit([lower(vu.lower_special(0x38, 1, 2)), lower(vu.lower_special(0x3B)),
+                                     lower(vu.flag_immediate(0x16, 3, 1)), lower(vu.flag_register(0x1A, 2, 3)),
+                                     lower(vu.branch(0x29, 0, 2, -5)), nop, *end]))
+        # An immediate can look like a store, and memory nothing was written to like a load.
+        self.assertTrue(either_unit([(store, vu.UPPER_NOP | vu.I_BIT), *end[:1], (0, 0)]))
+        for word in (vu.memory(0x00, 0xF, 1, 0, 0), store, vu.memory(0x04, 0x8, 2, 0, 0), vu.memory(0x05, 0x8, 2, 0, 0),
+                     *(vu.lower_special(op, 2, 1, 0xF) for op in (0x34, 0x35, 0x36, 0x37, 0x3E, 0x3F)),
+                     vu.lower_special(0x64, 0, 1, 0xF), vu.lower_special(0x70, 1, 0, 0xE), vu.lower_special(0x7B),
+                     vu.lower_special(0x6C, 2)):
+            self.assertFalse(either_unit([lower(word), *end]), f"{word:#010x}")
+        self.assertFalse(either_unit([lower(vu.branch(0x24, 0, 2)), nop]))
+        self.assertFalse(either_unit([lower(vu.branch(0x25, 1, 2)), nop]))
+        # VU0's code ends after 512 pairs, where its PC wraps around.
+        self.assertTrue(either_unit(end, at=509))
+        self.assertFalse(either_unit(end, at=510))
+        self.assertTrue(either_unit([lower(vu.branch(0x21, 1, 0, 500)), nop]))
+        self.assertFalse(either_unit([lower(vu.branch(0x21, 1, 0, 600)), nop]))
+
     def test_entries_must_be_pair_aligned_and_inside_code_memory(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -149,46 +186,45 @@ class CompileVuProgramsTests(unittest.TestCase):
             text, blocks = routines(output)
             self.assertEqual(sum(blocks), len(pairs))
             chunks = re.split(r"^static PS2_VU_CHUNK ", text, flags=re.M)[1:]
-            self.assertEqual(len(chunks), 3)
+            self.assertEqual(len(chunks), 5)
             for chunk in chunks:
-                self.assertLessEqual(sum(int(n) for n in re.findall(r"p\.fits<\d+u, (\d+)u>", chunk)), 256)
-            self.assertIn("return p.exit(0x10100u);", text)
-            self.assertIn("return p.exit(0x10200u);", text)
+                self.assertLessEqual(sum(int(n) for n in re.findall(r"p\.fits<\d+u, (\d+)u>", chunk)), 128)
+            for following in range(1, 5):
+                self.assertIn(f"return p.exit(0x10{following}00u);", text)
 
     def test_a_loop_that_fits_in_a_chunk_is_not_cut(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             work = (vu.immediate15(0x08, 2, 2, 1), vu.UPPER_NOP)
             nop = (vu.LOWER_NOP, vu.UPPER_NOP)
-            pairs = [work] * 119 + [(vu.immediate15(0x08, 8, 0, 3), vu.UPPER_NOP)]
+            pairs = [work] * 59 + [(vu.immediate15(0x08, 8, 0, 3), vu.UPPER_NOP)]
             head = len(pairs)
-            # 150 pairs, which the compiler cuts into blocks of 127 and 23.
-            pairs += [work] * 147 + [(vu.immediate15(0x09, 8, 8, 1), vu.UPPER_NOP)]
+            # 90 pairs in blocks of 50 and 40; the first ends with a branch to the second.
+            pairs += [work] * 48 + [(vu.branch(0x29, offset=1), vu.UPPER_NOP), nop]
+            pairs += [work] * 37 + [(vu.immediate15(0x09, 8, 8, 1), vu.UPPER_NOP)]
             pairs += [(vu.branch(0x29, 0, 8, head - (len(pairs) + 1)), vu.UPPER_NOP), nop]
             pairs += [(vu.LOWER_NOP, vu.UPPER_NOP | vu.E_BIT), nop]
             profile(root, pairs, [0])
             result, output = compile_profile(root)
             self.assertEqual(result.returncode, 0, result.stderr)
             text, blocks = routines(output)
-            self.assertEqual(sorted(blocks), [2, 23, 120, 127])
+            self.assertEqual(sorted(blocks), [2, 40, 50, 60])
             # Filling the first chunk would have cut the loop after its first block.
             self.assertEqual(text.count("static PS2_VU_CHUNK"), 2)
-            self.assertIn(f"goto b_{head + 127:04x};", text)
+            self.assertIn(f"goto b_{head + 50:04x};", text)
             self.assertIn(f"if (p.taken()) goto b_{head:04x};", text)
 
-    def test_routines_under_the_limit_compile_as_before(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            pairs = [(vu.immediate15(0x08, 2, 2, 1), vu.UPPER_NOP)] * 600
-            pairs += [(vu.LOWER_NOP, vu.UPPER_NOP | vu.E_BIT), (vu.LOWER_NOP, vu.UPPER_NOP)]
-            profile(root, pairs, [0])
-            result, output = compile_profile(root, options=("--max-routine-pairs", "1000"))
-            self.assertEqual(result.returncode, 0, result.stderr)
-            text, _ = routines(output)
-            self.assertNotIn("PS2_VU_CHUNK", text)
-            for limit in ("127", "x"):
-                result, _ = compile_profile(root, options=("--max-routine-pairs", limit))
-                self.assertNotEqual(result.returncode, 0)
+    def test_a_routine_of_one_chunk_is_compiled_as_it_is(self):
+        for work, chunks in ((126, 0), (127, 2)):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                pairs = [(vu.immediate15(0x08, 2, 2, 1), vu.UPPER_NOP)] * work
+                pairs += [(vu.LOWER_NOP, vu.UPPER_NOP | vu.E_BIT), (vu.LOWER_NOP, vu.UPPER_NOP)]
+                profile(root, pairs, [0])
+                result, output = compile_profile(root)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                text, _ = routines(output)
+                self.assertEqual(text.count("static PS2_VU_CHUNK"), chunks)
 
     def test_a_routine_of_a_thousand_chained_blocks_compiles(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -203,7 +239,31 @@ class CompileVuProgramsTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             text, blocks = routines(output)
             self.assertEqual(len(blocks), 1024)
-            self.assertEqual(text.count("static PS2_VU_CHUNK"), 8)
+            self.assertEqual(text.count("static PS2_VU_CHUNK"), 16)
+
+    def test_the_tables_say_whether_any_program_reads_the_status_flags(self):
+        nop = (vu.LOWER_NOP, vu.UPPER_NOP)
+        end = [(vu.LOWER_NOP, vu.UPPER_NOP | vu.E_BIT), nop]
+
+        def status_read(pairs):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                profile(root, pairs, [0])
+                result, output = compile_profile(root)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                tables = output.with_name("vu_programs_states.inc").read_text()
+                return re.search(r"kStatusRead = (true|false);", tables)[1] == "true"
+
+        self.assertFalse(status_read(end))
+        for op in (0x14, 0x16, 0x17):  # FSEQ, FSAND and FSOR
+            read = vu.flag_immediate(op, 3, 1)
+            self.assertTrue(status_read([(read, vu.UPPER_NOP), *end]))
+            # The interpreter can get to code that no recorded entry leads to.
+            self.assertTrue(status_read([*end, (read, vu.UPPER_NOP)]))
+            # With the I bit the lower word is a number.
+            self.assertFalse(status_read([(read, vu.UPPER_NOP | vu.I_BIT), *end]))
+        # FSSET only writes them.
+        self.assertFalse(status_read([(vu.flag_immediate(0x15, 0, 0), vu.UPPER_NOP), *end]))
 
 
 if __name__ == "__main__":

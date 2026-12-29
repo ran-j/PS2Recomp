@@ -266,6 +266,9 @@ static constexpr uint32_t kBootModePoolBytes = 0x00001000;
 
 static constexpr uint32_t kSifRpcModeNowait = 0x01;
 static constexpr uint32_t kSifRpcModeNoWbDc = 0x02;
+// What a blocking call costs its caller: about 0.1 ms on a console. Answered
+// for free, a guest loop polling the IOP spins thousands of times a field.
+static constexpr uint32_t kSifRpcRoundTripCycles = 29491u;
 static constexpr size_t kMaxSifModulePathBytes = 260;
 static constexpr uint32_t kMaxSifModuleLogs = 24;
 static constexpr size_t kSifModuleBufferProbeBytes = 2048;

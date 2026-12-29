@@ -2,6 +2,7 @@
 
 #include "runtime/gs/gs_types.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -10,6 +11,8 @@
 struct GSPreparedPresentation
 {
     virtual ~GSPreparedPresentation() = default;
+    // Whether displaying it would not have to wait. Any thread.
+    virtual bool ready() const { return true; }
     uint64_t sourceVsyncTick = 0u;
 };
 using GSPresentationTicket = std::shared_ptr<const GSPreparedPresentation>;
@@ -23,12 +26,19 @@ public:
     virtual void Reset() = 0;
 
     virtual void Submit(const GSPrimitiveBatch &batch) = 0;
-    // A run of primitives in order. Backends with per-call costs (a lock, a
-    // timer) override it to pay them once per run rather than per primitive.
-    virtual void SubmitMany(const GSPrimitiveBatch *const *batches, size_t count)
+    // How the frontend hands primitives over. Backends override it to do per
+    // run what does not depend on the primitive.
+    virtual void SubmitRun(const GSPrimitiveRun &run)
     {
-        for (size_t i = 0; i < count; ++i)
-            Submit(*batches[i]);
+        GSPrimitiveBatch batch;
+        batch.state = *run.state;
+        batch.vertexCount = static_cast<uint8_t>(run.verticesPerPrimitive);
+        for (uint32_t i = 0; i < run.primitives; ++i)
+        {
+            std::copy_n(run.vertices + size_t(i) * run.verticesPerPrimitive, run.verticesPerPrimitive,
+                        batch.vertices.begin());
+            Submit(batch);
+        }
     }
 
     virtual void BeginTransfer(const GSTransferCommand &command) = 0;
@@ -38,6 +48,14 @@ public:
     virtual void TextureFlush() = 0;
     virtual void Sync(GSSyncReason reason) = 0;
     virtual PresentationFrame Present(const GSPresentationRequest &request) = 0;
+    // Has the host start on all it was given. The ticket, if there is one, is
+    // ready once it is done with that. It displays nothing.
+    virtual GSPresentationTicket StartHostWork()
+    {
+        Flush();
+        Sync(GSSyncReason::Finish);
+        return {};
+    }
 
     virtual bool ClearFramebuffer(const GSContext &context, uint32_t rgba) = 0;
     virtual uint32_t ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) = 0;

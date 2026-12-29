@@ -330,6 +330,19 @@ public:
     void setExternalPresenter(FramePumpCallback pump, void *userData);
     [[nodiscard]] bool hasExternalPresenter() const { return m_framePump != nullptr; }
 
+    // Decides what an external presenter shows and when, in place of the
+    // display at every VBlank. present() is called over and over on the
+    // presenting thread: true means it took care of this turn, a short wait
+    // for the next frame included; false leaves the turn to the runtime.
+    class PresentScheduler
+    {
+    public:
+        virtual ~PresentScheduler() = default;
+        virtual bool present() = 0;
+    };
+    // Null to remove it. Not while the runtime runs.
+    void setPresentScheduler(PresentScheduler *scheduler) { m_presentScheduler = scheduler; }
+
     using RecompiledFunction = void (*)(uint8_t *, R5900Context *, PS2Runtime *);
 
     enum class GuestBranchKind
@@ -568,6 +581,7 @@ private:
     std::atomic<bool> m_stopRequested{false};
     FramePumpCallback m_framePump = nullptr;
     void *m_framePumpUserData = nullptr;
+    PresentScheduler *m_presentScheduler = nullptr;
     DebugUiCallback m_debugUiInitCallback = nullptr;
     DebugUiCallback m_debugUiDrawCallback = nullptr;
     DebugUiCallback m_debugUiShutdownCallback = nullptr;
