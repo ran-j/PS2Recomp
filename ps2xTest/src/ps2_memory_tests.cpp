@@ -1200,6 +1200,70 @@ void register_ps2_memory_tests()
             t.IsTrue(secondOk, "second queued PATH3 packet should flush in-order");
         });
 
+        tc.Run("PATH3 unmask window closed by the next MSKPATH3 lets one GIF packet through", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            std::vector<std::vector<uint8_t>> captured;
+            mem.setGifPacketCallback([&](const uint8_t *data, uint32_t sizeBytes)
+            {
+                captured.emplace_back(data, data + sizeBytes);
+            });
+
+            // PACKED, NLOOP=1, NREG=1, EOP, one A+D NOP write
+            const uint64_t wordsA[] = {0x1000000000008001ull, 0xEull, 0x10ull, 0x7Full};
+            const uint64_t wordsB[] = {0x1000000000008001ull, 0xEull, 0x40ull, 0x7Full};
+            std::vector<uint8_t> packetA(sizeof(wordsA));
+            std::vector<uint8_t> packetB(sizeof(wordsB));
+            std::memcpy(packetA.data(), wordsA, sizeof(wordsA));
+            std::memcpy(packetB.data(), wordsB, sizeof(wordsB));
+            std::vector<uint8_t> chain = packetA;
+            chain.insert(chain.end(), packetB.begin(), packetB.end());
+
+            const uint32_t setMask = makeVifCmd(0x06u, 0u, 0x8000u);
+            const uint32_t clearMask = makeVifCmd(0x06u, 0u, 0x0000u);
+            mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&setMask), sizeof(setMask));
+            mem.submitGifPacket(GifPathId::Path3, chain.data(), static_cast<uint32_t>(chain.size()));
+            t.Equals(captured.size(), static_cast<size_t>(0u), "masked PATH3 data should stay queued");
+
+            const uint32_t window[] = {clearMask, setMask};
+            mem.processVIF1Data(reinterpret_cast<const uint8_t *>(window), sizeof(window));
+            t.Equals(captured.size(), static_cast<size_t>(1u), "a closed window should stop at the first EOP");
+            t.IsTrue(captured.size() == 1u && captured[0] == packetA, "the first window should pass packet A");
+
+            mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&clearMask), sizeof(clearMask));
+            t.Equals(captured.size(), static_cast<size_t>(2u), "the next unmask should resume the same chain");
+            t.IsTrue(captured.size() == 2u && captured[1] == packetB, "the second window should pass packet B");
+        });
+
+        tc.Run("PATH3 left unmasked releases all queued packets in order", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            std::vector<uint8_t> released;
+            mem.setGifPacketCallback([&](const uint8_t *data, uint32_t sizeBytes)
+            {
+                released.insert(released.end(), data, data + sizeBytes);
+            });
+
+            std::vector<uint8_t> chain;
+            for (uint64_t i = 0u; i < 3u; ++i)
+            {
+                const uint64_t words[] = {0x1000000000008001ull, 0xEull, i, 0x7Full};
+                const auto *bytes = reinterpret_cast<const uint8_t *>(words);
+                chain.insert(chain.end(), bytes, bytes + sizeof(words));
+            }
+
+            const uint32_t setMask = makeVifCmd(0x06u, 0u, 0x8000u);
+            const uint32_t clearMask = makeVifCmd(0x06u, 0u, 0x0000u);
+            mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&setMask), sizeof(setMask));
+            mem.submitGifPacket(GifPathId::Path3, chain.data(), static_cast<uint32_t>(chain.size()));
+            mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&clearMask), sizeof(clearMask));
+            t.IsTrue(released == chain, "every queued packet should be released once and in order");
+        });
+
         tc.Run("GIF arbiter prioritizes PATH1 then PATH2 then PATH3", [](TestCase &t)
         {
             std::vector<uint8_t> order;

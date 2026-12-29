@@ -341,6 +341,7 @@ bool PS2Memory::initialize(size_t ramSize)
     m_codeRegions.clear();
     m_path3Masked = false;
     m_path3MaskedFifo.clear();
+    m_path3MaskedOffset = 0u;
     m_vif1PendingPath2ImageQwc = 0u;
     m_vif1PendingPath2DirectHl = false;
     resetEeTimers();
@@ -2300,12 +2301,68 @@ void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
 
     for (const auto &packet : m_path3MaskedFifo)
     {
-        if (packet.size() >= 16u)
-            emit(packet.data(), static_cast<uint32_t>(packet.size()));
+        if (packet.size() >= m_path3MaskedOffset + 16u)
+            emit(packet.data() + m_path3MaskedOffset, static_cast<uint32_t>(packet.size() - m_path3MaskedOffset));
+        m_path3MaskedOffset = 0u;
     }
     m_path3MaskedFifo.clear();
 
     if (m_gifArbiter && drainImmediately)
+        m_gifArbiter->drain();
+}
+
+void PS2Memory::advanceMaskedPath3Packet()
+{
+    if (m_path3Masked || m_path3MaskedFifo.empty())
+        return;
+
+    const std::vector<uint8_t> &data = m_path3MaskedFifo.front();
+    const size_t start = m_path3MaskedOffset;
+    size_t end = start;
+    while (end + 16u <= data.size())
+    {
+        uint64_t tag = 0u;
+        std::memcpy(&tag, data.data() + end, sizeof(tag));
+        const uint64_t nloop = tag & 0x7FFFu;
+        const uint64_t nregField = (tag >> 60u) & 0xFu;
+        const uint64_t nreg = nregField != 0u ? nregField : 16u;
+        const uint32_t format = static_cast<uint32_t>((tag >> 58u) & 0x3u);
+        uint64_t bytes = nloop * 16u; // IMAGE, IMAGE2
+        if (format == 0u)             // PACKED
+            bytes = nloop * nreg * 16u;
+        else if (format == 1u) // REGLIST
+            bytes = (nloop * nreg * 8u + 15u) & ~15ull;
+
+        if (bytes > data.size() - end - 16u)
+        {
+            end = data.size();
+            break;
+        }
+        end += 16u + static_cast<size_t>(bytes);
+        if ((tag & 0x8000u) != 0u) // EOP
+            break;
+    }
+
+    if (end > start)
+    {
+        const uint32_t size = static_cast<uint32_t>(end - start);
+        if (m_gifArbiter)
+            m_gifArbiter->submit(GifPathId::Path3, data.data() + start, size, false);
+        else if (m_gifPacketCallback)
+            m_gifPacketCallback(data.data() + start, size);
+    }
+
+    if (end + 16u > data.size())
+    {
+        m_path3MaskedFifo.erase(m_path3MaskedFifo.begin());
+        m_path3MaskedOffset = 0u;
+    }
+    else
+    {
+        m_path3MaskedOffset = end;
+    }
+
+    if (m_gifArbiter)
         m_gifArbiter->drain();
 }
 
@@ -2373,7 +2430,7 @@ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint3
     static constexpr uint32_t D_STAT = 0x1000E010u;
     static constexpr uint32_t D_CTRL = 0x1000E000u;
 
-    if (!m_rdram || !m_gsVRAM || m_path3Masked)
+    if (!m_rdram || !m_gsVRAM || m_path3Masked || !m_path3MaskedFifo.empty())
         return false;
     if (m_gifArbiter && !m_gifArbiter->empty())
         return false;
@@ -2569,7 +2626,7 @@ bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t c
     static constexpr uint32_t D_STAT = 0x1000E010u;
     static constexpr uint32_t D_CTRL = 0x1000E000u;
 
-    if (!m_rdram || !m_gsVRAM || m_path3Masked)
+    if (!m_rdram || !m_gsVRAM || m_path3Masked || !m_path3MaskedFifo.empty())
         return false;
     if (m_gifArbiter && !m_gifArbiter->empty())
         return false;
