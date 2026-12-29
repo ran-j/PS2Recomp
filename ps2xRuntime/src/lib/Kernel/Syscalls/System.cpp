@@ -494,16 +494,20 @@ namespace ps2_syscalls
             if (stackSizeSigned > 0)
             {
                 const uint32_t requestedSize = static_cast<uint32_t>(stackSizeSigned);
-                if (requestedSize < PS2_RAM_SIZE)
+                if (requestedSize < PS2_RAM_SIZE - 0x1000u)
                 {
-                    // Anchor the initial $sp at the very top of RDRAM. Games link
-                    // static arenas right under their expected stack region (MOH:
-                    // Vanguard's arena ends at 0x1FD81C0); honoring the requested
-                    // size here put the live frames *inside* that arena, so the
-                    // game's zero-fill smashed its own saved $ra and the main
-                    // thread went dormant with pc=0. The requested size is still
-                    // recorded as the thread's stack_size metadata.
-                    sp = PS2_RAM_SIZE - 0x10;
+                    // Kernel placement for the automatic stack (measured from
+                    // PCSX2 save states of Buzz! PAL, real EE kernel, via
+                    // @alexandrepa): the region ends 4 KiB below the top of
+                    // RDRAM, i.e. base = RAM - 0x1000 - size, and the initial
+                    // $sp starts 0x2A0 below that end. Returning the base
+                    // itself as $sp (the old RAM - size) put the live frames
+                    // at the bottom of the region -- inside MOH:Vanguard's
+                    // static arena (ends 0x1FD81C0), whose zero-fill smashed
+                    // the saved $ra chain -- and, since #359 reserves async
+                    // callback stacks right below the recorded base, on top
+                    // of the live main stack in Buzz!.
+                    sp = PS2_RAM_SIZE - 0x1000u - 0x2A0u;
                 }
                 else
                 {
@@ -530,32 +534,29 @@ namespace ps2_syscalls
         sp &= ~0xFu;
         if (stack == 0xFFFFFFFFu)
         {
-            // stack=-1 means kernel-managed: the kernel picked the
-            // region and anchored $sp at its TOP. Record the region BASE (the
-            // low edge below the anchor): `stack` is a base everywhere else in
-            // the ABI (CreateThread passes the low address, ReferThreadStatus
-            // reports the allocation's lower bound), and a base above every
-            // real frame is what fed the T12 spy fallback (invocationEntrySp
-            // treated owner.stack as a floor and declined all main $sp).
-            // base + stackSize reconstructs the anchor exactly.
-            initialStack = sp - stackSize;
+            // stack=-1 means kernel-managed: record the region BASE the
+            // kernel records (RAM - 0x1000 - size), not the initial $sp.
+            // `stack` is a base everywhere else in the ABI (CreateThread
+            // passes the low address, ReferThreadStatus reports the
+            // allocation's lower bound).
+            initialStack = (stackSize != 0u && stackSize < PS2_RAM_SIZE - 0x1000u)
+                               ? PS2_RAM_SIZE - 0x1000u - stackSize
+                               : 0u;
         }
         else if (stack != 0u)
         {
             initialStack = stack;
         }
 
-        RUNTIME_LOG("[SetupThread] stack=0x" << std::hex << stack
-                                             << " stackSize=0x" << stackSizeSigned
-                                             << " curSp=0x" << currentSp
-                                             << " -> sp=0x" << sp
-                                             << std::dec << "\n");
         scheduler.setupCurrentThread(initialStack, stackSize, getRegU32(ctx, 28));
         if (stack != 0u && stackSize != 0u && stackSize < PS2_RAM_SIZE)
         {
             // crt0 often places the main stack in the top of RAM, where callback stacks are carved from.
-            const uint32_t stackBase = stack == 0xFFFFFFFFu ? PS2_RAM_SIZE - stackSize : stack;
-            runtime->excludeAsyncCallbackStackRange(stackBase, stackBase + stackSize);
+            const uint32_t stackBase = stack == 0xFFFFFFFFu ? initialStack : stack;
+            if (stackBase != 0u)
+            {
+                runtime->excludeAsyncCallbackStackRange(stackBase, stackBase + stackSize);
+            }
         }
         setReturnU32(ctx, sp);
     }

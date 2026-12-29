@@ -5903,10 +5903,10 @@ void register_ps2_gs_tests()
             t.IsTrue(g_gsSyncCallbackSp.load(std::memory_order_acquire) != kGsCallbackCallerSp,
                      "callback invocation must not reuse the caller stack");
             // With the game's own kernel-managed SetupThread shape recorded
-            // (stack=-1, 0x28000), the automatic main stack must anchor at the
-            // top of RDRAM and the metadata must expose the BASE below it.
-            t.Equals(g_gsSyncCallbackSetupSp.load(std::memory_order_acquire), PS2_RAM_SIZE - 0x10u,
-                     "SetupThread(stack=-1) should anchor the automatic main stack at the top of RDRAM");
+            // (stack=-1, 0x28000), the automatic main stack must use the
+            // kernel placement: $sp = RAM - 0x1000 - 0x2A0.
+            t.Equals(g_gsSyncCallbackSetupSp.load(std::memory_order_acquire), 0x01FFED60u,
+                     "SetupThread(stack=-1) should return the kernel automatic-stack $sp");
         });
 
         tc.Run("GS T4HL/T4HH shared-plane upload preserves both index planes via RMW", [](TestCase &t)
