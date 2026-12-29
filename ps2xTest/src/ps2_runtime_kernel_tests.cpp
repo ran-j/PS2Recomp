@@ -5,6 +5,7 @@
 #include "ps2_stubs.h"
 #include "runtime/ee_scheduler.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -362,6 +363,30 @@ namespace
         {
             runtime->requestStop();
         }
+    }
+
+    constexpr uint32_t kCallbackStackThreadCount = 100u; // more than the 64 slots of the callback stack area
+    uint32_t gCallbackStackThreadsRun = 0u;
+    bool gCallbackStackExhausted = false;
+    std::vector<uint32_t> gCallbackStackTops;
+
+    void schedulerCallbackStackThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        try
+        {
+            gCallbackStackTops.push_back(runtime->eeScheduler().invocationStackTop());
+        }
+        catch (const std::runtime_error &)
+        {
+            gCallbackStackExhausted = true;
+        }
+        if (++gCallbackStackThreadsRun == kCallbackStackThreadCount)
+        {
+            ctx->pc = 0u;
+            runtime->requestStop();
+            return;
+        }
+        ExitDeleteThread(rdram, ctx, runtime);
     }
 
     void schedulerRotateA(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -1243,6 +1268,37 @@ void register_ps2_runtime_kernel_tests()
             setRegU32(env.ctx, 4, static_cast<uint32_t>(threadId));
             DeleteThread(env.rdram.data(), &env.ctx, &env.runtime);
             t.Equals(getRegS32(env.ctx, 2), threadId, "DeleteThread should return the thread id");
+        });
+
+        tc.Run("callback stacks of deleted threads are reused", [](TestCase &t)
+        {
+            TestEnv env;
+            env.runtime.registerFunction(K_SCHED_MAIN, schedulerMainExit);
+            env.runtime.registerFunction(K_SCHED_A, schedulerCallbackStackThread);
+            std::vector<int> trace;
+            gSchedulerTrace = &trace;
+            gCallbackStackThreadsRun = 0u;
+            gCallbackStackExhausted = false;
+            gCallbackStackTops.clear();
+
+            R5900Context mainContext{};
+            mainContext.pc = K_SCHED_MAIN;
+            EeScheduler &ee = env.runtime.eeScheduler();
+            ee.reset(env.rdram.data(), mainContext);
+            for (uint32_t i = 0u; i < kCallbackStackThreadCount; ++i)
+            {
+                const int id = ee.createThread(EeThreadCreateParams{0u, K_SCHED_A, 0u, 0u, 0u, 5, 0u});
+                ee.startThread(id, 0u, mainContext, false);
+            }
+            ee.run();
+            gSchedulerTrace = nullptr;
+
+            t.Equals(gCallbackStackThreadsRun, kCallbackStackThreadCount, "every thread should run");
+            t.IsFalse(gCallbackStackExhausted, "threads that delete themselves should not exhaust the callback stacks");
+            t.IsTrue(!gCallbackStackTops.empty() &&
+                         std::all_of(gCallbackStackTops.begin(), gCallbackStackTops.end(),
+                                     [](uint32_t top) { return top == gCallbackStackTops.front(); }),
+                     "each thread should reuse the slot of the deleted one");
         });
 
         tc.Run("SetupThread exposes stable main stack metadata through ReferThreadStatus", [](TestCase &t)

@@ -1199,6 +1199,21 @@ uint32_t EeScheduler::invocationStackTop()
     {
         return existing->second;
     }
+    // A deleted thread can no longer run a callback, so its slots are free. Reuse them before
+    // growing the fixed callback stack area: games that create a thread per movie or per streamed
+    // resource get a new thread id every time and would otherwise exhaust it.
+    for (auto it = m_invocationStackTops.begin(); it != m_invocationStackTops.end(); ++it)
+    {
+        const int previousOwner = static_cast<int32_t>(static_cast<uint32_t>(it->first >> 32u));
+        if (!m_threads.contains(previousOwner))
+        {
+            auto slot = m_invocationStackTops.extract(it);
+            const uint32_t reusedTop = slot.mapped();
+            slot.key() = key;
+            m_invocationStackTops.insert(std::move(slot));
+            return reusedTop;
+        }
+    }
     constexpr uint32_t kInvocationStackSize = 0x4000u;
     const uint32_t top = m_runtime.reserveAsyncCallbackStack(kInvocationStackSize, 16u);
     if (top == 0u)
