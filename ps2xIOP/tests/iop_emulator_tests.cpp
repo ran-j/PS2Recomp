@@ -870,6 +870,59 @@ namespace
     // Registers an RPC server from module start, then starts a low-priority thread that sets 0x102F0 to 1,
     // spins inside CpuSuspendIntr for a long while, sets the marker to 2, resumes interrupts and sleeps.
     // The server function reports the marker it sees.
+    // A module that starts a thread, then returns NO_RESIDENT_END: what USBD.IRX does without a USB controller.
+    void writeNonResidentThreadIrx(TestHost &host, uint32_t address)
+    {
+        constexpr uint32_t codeOffset = 0x100u;
+        constexpr uint32_t loadAddress = 0x00010000u;
+        constexpr uint32_t createThreadStub = loadAddress + 0x114u;
+        constexpr uint32_t startThreadStub = loadAddress + 0x11Cu;
+
+        ElfHeader header{};
+        header.ident[0] = 0x7Fu; header.ident[1] = 'E'; header.ident[2] = 'L'; header.ident[3] = 'F';
+        header.ident[4] = 1u; header.ident[5] = 1u; header.ident[6] = 1u;
+        header.type = 2u; header.machine = 8u; header.version = 1u;
+        header.entry = loadAddress; header.phoff = sizeof(ElfHeader);
+        header.ehsize = sizeof(ElfHeader); header.phentsize = sizeof(ProgramHeader); header.phnum = 1u;
+
+        ProgramHeader program{};
+        program.type = 1u; program.offset = codeOffset; program.vaddr = loadAddress; program.paddr = loadAddress;
+        program.filesz = 0x300u; program.memsz = 0x300u; program.flags = 7u; program.align = 4u;
+
+        const auto jal = [](uint32_t target) { return 0x0C000000u | ((target >> 2u) & 0x03FFFFFFu); };
+        const uint32_t entry[] = {
+            0x27BDFFE0u, 0xAFBF001Cu,                 // addiu sp, -0x20; sw ra, 0x1c(sp)
+            0x3C040001u, 0x34840140u,                 // a0 = thread parameters
+            jal(createThreadStub), 0x00000000u,
+            0x00402021u, 0x00002821u,                 // a0 = thread id, a1 = 0
+            jal(startThreadStub), 0x00000000u,
+            0x8FBF001Cu, 0x24020001u,                 // return NO_RESIDENT_END
+            0x27BD0020u, 0x03E00008u, 0x00000000u,
+        };
+        const uint32_t threadImports[] = {
+            0x41E00000u, 0u, 0x00000101u, 0x61626874u, 0x00006573u, // "thbase"
+            0x03E00008u, 0x24000004u,                                 // CreateThread
+            0x03E00008u, 0x24000006u,                                 // StartThread
+            0u, 0u,
+        };
+        const uint32_t threadParameters[] = {0x02000000u, 0u, loadAddress + 0x200u, 0x800u, 0x20u};
+        const uint32_t thread[] = {
+            0x3C080001u,                              // t0 = 0x10000
+            0x8D0902F0u, 0x00000000u, 0x25290001u,    // loop: ++counter
+            0xAD0902F0u,
+            0x1000FFFBu, 0x00000000u,
+        };
+
+        std::vector<uint8_t> segment(program.filesz, 0u);
+        std::memcpy(segment.data(), entry, sizeof(entry));
+        std::memcpy(segment.data() + 0x100u, threadImports, sizeof(threadImports));
+        std::memcpy(segment.data() + 0x140u, threadParameters, sizeof(threadParameters));
+        std::memcpy(segment.data() + 0x200u, thread, sizeof(thread));
+        std::memcpy(host.guest.data() + address, &header, sizeof(header));
+        std::memcpy(host.guest.data() + address + sizeof(header), &program, sizeof(program));
+        std::memcpy(host.guest.data() + address + codeOffset, segment.data(), segment.size());
+    }
+
     void writeCriticalSectionRpcIrx(TestHost &host, uint32_t address, uint32_t sid)
     {
         constexpr uint32_t codeOffset = 0x100u;
@@ -1495,6 +1548,17 @@ int main()
     const ModuleLoadResult argvProbe = iop.loadModuleBuffer(0x100u, probeArgs, sizeof(probeArgs));
     if (!expect(argvProbe.handled && argvProbe.startResult == static_cast<int32_t>((3u << 16) | ('a' << 8) | 'b'),
                 "IRX entry did not receive argc/argv built from the SIF arguments")) return 1;
+
+    // A module that does not stay resident must not leave threads behind.
+    iop.reset();
+    writeNonResidentThreadIrx(host, 0x100u);
+    if (!expect(iop.loadModuleBuffer(0x100u).startResult == 1, "Non-resident module did not start")) return 1;
+    uint32_t counterBefore = 0u;
+    uint32_t counterAfter = 0u;
+    (void)iop.readMemory(0x000102F0u, &counterBefore, sizeof(counterBefore));
+    iop.runEeCycles(8u * 4096u);
+    (void)iop.readMemory(0x000102F0u, &counterAfter, sizeof(counterAfter));
+    if (!expect(counterAfter == counterBefore, "A thread of a non-resident module is still running")) return 1;
 
     std::cout << "ps2xIOP emulator smoke tests passed\n";
     return 0;

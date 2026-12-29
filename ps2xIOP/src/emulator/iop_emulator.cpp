@@ -783,6 +783,14 @@ namespace ps2x::iop::detail
             if (args)
                 freeAllocation(args);
             module.resident = startResult == 0u || startResult == 2u;
+            if (!module.resident)
+            {
+                // The start routine gave up (USBD.IRX without a USB controller, for example) and the module
+                // does not stay in memory. Threads it created and could not delete would otherwise keep
+                // looping on event flags that no longer exist and starve every thread of lower priority.
+                kernel.terminateThreadsInRange(module.base, module.size);
+                kernel.cleanupDeadThreads();
+            }
             result.moduleId = module.id;
             result.startResult = static_cast<int32_t>(startResult);
             modules[module.id] = std::move(module);
