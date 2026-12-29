@@ -175,6 +175,25 @@ namespace
         runtime->requestStop();
     }
 
+    uint32_t g_crtMode = 2u;
+
+    void schedulerCrtModeVSyncWait(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        EeScheduler &scheduler = runtime->eeScheduler();
+        if (scheduler.currentVSyncTick() >= 2u)
+        {
+            ctx->pc = 0u;
+            runtime->requestStop();
+            return;
+        }
+        setRegU32(*ctx, 4, 1u);
+        setRegU32(*ctx, 5, g_crtMode);
+        setRegU32(*ctx, 6, 0u);
+        GsSetCrt(rdram, ctx, runtime);
+        ctx->pc = kVSyncWaitPc;
+        scheduler.waitVSync(scheduler.currentVSyncTick());
+    }
+
     void schedulerIntcHandler(uint8_t *, R5900Context *ctx, PS2Runtime *)
     {
         g_dispatchTrace.push_back(2);
@@ -523,6 +542,32 @@ void register_ps2_runtime_interrupt_tests()
             t.Equals(g_resumedResult, 0, "the first VBlank field should return even-field parity");
             t.Equals(g_vsyncCsr & 0x2000ull, 0x2000ull,
                      "the first VBlank should publish GS CSR.FIELD before resuming guest code");
+        });
+
+        tc.Run("PAL CRT mode runs VBlank at 50 Hz", [](TestCase &t)
+        {
+            auto cyclesForTwoVBlanks = [&](uint32_t crtMode)
+            {
+                TestEnv env;
+                t.IsTrue(env.runtime.memory().initialize(), "runtime memory initialize should succeed");
+                env.runtime.registerFunction(kVSyncWaitPc, schedulerCrtModeVSyncWait);
+                g_crtMode = crtMode;
+                R5900Context mainContext{};
+                mainContext.pc = kVSyncWaitPc;
+                env.runtime.eeScheduler().reset(env.rdram.data(), mainContext);
+                env.runtime.eeScheduler().run();
+                t.Equals(env.runtime.eeScheduler().vblankRateDenominator(), crtMode == 3u ? 1200u : 1001u,
+                         "SetGsCrt should select the vblank rate");
+                return env.runtime.eeScheduler().snapshot().eeCycle;
+            };
+
+            // The first VBlank is already scheduled when the guest selects the mode; the second one follows it.
+            const uint64_t ntscCycles = cyclesForTwoVBlanks(2u);
+            const uint64_t palCycles = cyclesForTwoVBlanks(3u);
+            constexpr uint64_t kExpectedExtraCycles = (20000u - 16667u) * EeScheduler::kEeClockHz / 1000000u;
+            const uint64_t extra = palCycles > ntscCycles ? palCycles - ntscCycles : 0u;
+            t.IsTrue(extra > kExpectedExtraCycles * 9u / 10u && extra < kExpectedExtraCycles * 11u / 10u,
+                     "a PAL field should last 20 ms of EE time instead of 16.667 ms");
         });
 
         tc.Run("VBlank IRQ invocation completes before the resumed base context", [](TestCase &t)

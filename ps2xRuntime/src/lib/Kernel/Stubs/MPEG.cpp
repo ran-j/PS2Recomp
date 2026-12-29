@@ -742,7 +742,17 @@ namespace ps2_stubs
             return wholeQ32 + remainderQ32;
         }
 
-        uint64_t presentationTickForFrame(MpegPlaybackState &playback, const MpegDecodedFrame &frame, uint64_t currentTickQ32)
+        // The intervals above count NTSC fields; vblank ticks are longer in a PAL mode.
+        uint64_t ntscFieldsToVBlankTicksQ32(uint64_t fieldsQ32, uint32_t vblankRateDenominator)
+        {
+            if (vblankRateDenominator == EeScheduler::kNtscVBlankRateDenominator)
+            {
+                return fieldsQ32;
+            }
+            return (fieldsQ32 * EeScheduler::kNtscVBlankRateDenominator + vblankRateDenominator / 2u) / vblankRateDenominator;
+        }
+
+        uint64_t presentationTickForFrame(MpegPlaybackState &playback, const MpegDecodedFrame &frame, uint64_t currentTickQ32, uint32_t vblankRateDenominator)
         {
             if (frame.pts90k < 0)
             {
@@ -763,10 +773,12 @@ namespace ps2_stubs
             const int64_t delta = mpegPtsDelta90k(playback.firstPresentedPts90k, frame.pts90k);
             if (delta >= 0)
             {
-                return playback.ptsPresentationBaseTickQ32 + mpegPtsDeltaToVSyncQ32(static_cast<uint64_t>(delta));
+                return playback.ptsPresentationBaseTickQ32 +
+                       ntscFieldsToVBlankTicksQ32(mpegPtsDeltaToVSyncQ32(static_cast<uint64_t>(delta)), vblankRateDenominator);
             }
 
-            const uint64_t backwards = mpegPtsDeltaToVSyncQ32(static_cast<uint64_t>(-delta));
+            const uint64_t backwards =
+                ntscFieldsToVBlankTicksQ32(mpegPtsDeltaToVSyncQ32(static_cast<uint64_t>(-delta)), vblankRateDenominator);
             return playback.ptsPresentationBaseTickQ32 > backwards
                        ? playback.ptsPresentationBaseTickQ32 - backwards
                        : 0u;
@@ -2327,8 +2339,12 @@ namespace ps2_stubs
                 const uint64_t currentTick = runtime->eeScheduler().currentVSyncTick();
                 const uint64_t currentTickQ32 = currentTick << 32u;
                 const MpegDecodedFrame &nextFrame = playback.decodedFrames.front();
-                const uint64_t frameIntervalQ32 = decodedFrameIntervalQ32(playback, nextFrame);
-                uint64_t presentationTargetQ32 = presentationTickForFrame(playback, nextFrame, currentTickQ32);
+                const uint32_t vblankRateDenominator = runtime->eeScheduler().vblankRateDenominator();
+                const uint64_t frameIntervalQ32 =
+                    std::max(kPictureClockOne,
+                             ntscFieldsToVBlankTicksQ32(decodedFrameIntervalQ32(playback, nextFrame), vblankRateDenominator));
+                uint64_t presentationTargetQ32 =
+                    presentationTickForFrame(playback, nextFrame, currentTickQ32, vblankRateDenominator);
 
                 if (currentTickQ32 > presentationTargetQ32 && currentTickQ32 - presentationTargetQ32 >= frameIntervalQ32)
                 {

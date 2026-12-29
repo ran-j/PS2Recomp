@@ -339,6 +339,14 @@ public:
     void dispatchIrq(bool dmac, uint32_t cause);
     void setVSyncFlag(uint32_t flagAddress, uint32_t tickAddress);
     [[nodiscard]] uint64_t currentVSyncTick() const noexcept;
+
+    // The vblank rate of the CRT mode is kVBlankRateNumerator / vblankRateDenominator() Hz:
+    // 60000/1001 (NTSC, the default) or 60000/1200 = 50 (PAL).
+    static constexpr uint32_t kVBlankRateNumerator = 60000u;
+    static constexpr uint32_t kNtscVBlankRateDenominator = 1001u;
+    static constexpr uint32_t kPalVBlankRateDenominator = 1200u;
+    void setPalVBlankRate(bool pal) noexcept;
+    [[nodiscard]] uint32_t vblankRateDenominator() const noexcept;
     uint32_t setGsVSyncCallback(uint32_t callback, uint32_t gp, uint32_t sp);
 
     [[noreturn]] void waitVSync(uint64_t afterTick, int fixedResult = -1, std::function<void(R5900Context &)> completion = {});
@@ -450,6 +458,7 @@ private:
     uint64_t m_eventSequence = 0;
     uint64_t m_invocationSequence = 0;
     uint64_t m_vsyncTick = 0;
+    std::atomic<bool> m_palVBlankRate{false};
     uint32_t m_vsyncFlagAddress = 0;
     uint32_t m_vsyncTickAddress = 0;
     uint32_t m_gsVSyncCallback = 0;

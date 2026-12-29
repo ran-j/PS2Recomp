@@ -32,7 +32,8 @@ namespace
     constexpr uint32_t WEF_OR = 0x01u;
     constexpr uint32_t WEF_CLEAR = 0x10u;
     constexpr uint32_t WEF_CLEAR_ALL = 0x20u;
-    constexpr auto kVBlankPeriod = std::chrono::microseconds(16667);
+    constexpr uint64_t kNtscVBlankPeriodMicroseconds = 16667u;
+    constexpr uint64_t kPalVBlankPeriodMicroseconds = 20000u;
     constexpr auto kVBlankDuration = std::chrono::microseconds(500);
     constexpr uint64_t kAlarmTickMicroseconds = 64u;
     constexpr uint32_t kDebugPublishDispatchInterval = 4096u;
@@ -51,7 +52,6 @@ namespace
         return std::chrono::seconds(wholeSeconds) + std::chrono::nanoseconds(remainingNanoseconds);
     }
 
-    constexpr uint64_t kVBlankPeriodCycles = microsecondsToEeCycles(16667u);
     constexpr uint64_t kVBlankDurationCycles = microsecondsToEeCycles(500u);
     constexpr uint64_t kAlarmTickCycles = microsecondsToEeCycles(kAlarmTickMicroseconds);
 
@@ -127,6 +127,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_eventSequence = 0;
     m_invocationSequence = 0;
     m_vsyncTick = 0;
+    m_palVBlankRate.store(false, std::memory_order_relaxed);
     m_vsyncFlagAddress = 0;
     m_vsyncTickAddress = 0;
     m_gsVSyncCallback = 0;
@@ -148,8 +149,8 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     main.status = EeThreadStatus::Ready;
     m_threads.emplace(main.id, std::move(main));
     m_readyQueues[0].push_back(kMainThreadId);
-    scheduleEvent(m_eeCycle + kVBlankPeriodCycles,
-                  std::chrono::steady_clock::now() + kVBlankPeriod,
+    scheduleEvent(m_eeCycle + microsecondsToEeCycles(kNtscVBlankPeriodMicroseconds),
+                  std::chrono::steady_clock::now() + std::chrono::microseconds(kNtscVBlankPeriodMicroseconds),
                   EeEvent{EeEventType::VBlankStart, 0, 0});
     publishSnapshot();
 }
@@ -1338,6 +1339,16 @@ uint64_t EeScheduler::currentVSyncTick() const noexcept
     return m_vsyncTick;
 }
 
+void EeScheduler::setPalVBlankRate(bool pal) noexcept
+{
+    m_palVBlankRate.store(pal, std::memory_order_relaxed);
+}
+
+uint32_t EeScheduler::vblankRateDenominator() const noexcept
+{
+    return m_palVBlankRate.load(std::memory_order_relaxed) ? kPalVBlankRateDenominator : kNtscVBlankRateDenominator;
+}
+
 uint32_t EeScheduler::setGsVSyncCallback(uint32_t callback, uint32_t gp, uint32_t sp)
 {
     assertExecutor();
@@ -1883,12 +1894,16 @@ void EeScheduler::processDueDeadlines()
                 // backlog of past deadlines that fire back-to-back once the load drops, running
                 // the game faster than real time until the debt is repaid.
                 const auto now = std::chrono::steady_clock::now();
-                const auto hostBase = (now - scheduled.hostDeadline > kVBlankPeriod) ? now : scheduled.hostDeadline;
+                const uint64_t periodMicroseconds = m_palVBlankRate.load(std::memory_order_relaxed)
+                                                        ? kPalVBlankPeriodMicroseconds
+                                                        : kNtscVBlankPeriodMicroseconds;
+                const auto vblankPeriod = std::chrono::microseconds(periodMicroseconds);
+                const auto hostBase = (now - scheduled.hostDeadline > vblankPeriod) ? now : scheduled.hostDeadline;
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                               hostBase + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
-                scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
-                              hostBase + kVBlankPeriod,
+                scheduleEvent(scheduled.deadlineCycle + microsecondsToEeCycles(periodMicroseconds),
+                              hostBase + vblankPeriod,
                               EeEvent{EeEventType::VBlankStart, 0, 0});
             }
             processEvent(scheduled.event);
