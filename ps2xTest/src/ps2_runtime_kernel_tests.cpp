@@ -1199,6 +1199,39 @@ void register_ps2_runtime_kernel_tests()
             t.Equals(setupSp & 0xFu, 0u, "SetupThread should always return a 16-byte aligned stack pointer");
         });
 
+        tc.Run("SetupThread uses the kernel automatic main stack placement", [](TestCase &t)
+        {
+            TestEnv env;
+            constexpr uint32_t kMainStackSize = 0x00028000u;
+            constexpr uint32_t kExpectedStack = 0x01FFED60u; // RAM - 0x1000 - 0x2A0
+            constexpr uint32_t kExpectedBase = PS2_RAM_SIZE - 0x1000u - kMainStackSize;
+
+            env.ctx.pc = 0x00100000u;
+            setRegU32(env.ctx, 29, 0u); // crt0 zeroes $sp before asking the kernel
+            setRegU32(env.ctx, 4, 0u);  // gp
+            setRegU32(env.ctx, 5, 0xFFFFFFFFu);
+            setRegU32(env.ctx, 6, kMainStackSize);
+            t.IsTrue(callSyscall(0x3Cu, env.rdram.data(), &env.ctx, &env.runtime),
+                     "SetupThread syscall should dispatch");
+            t.Equals(::getRegU32(&env.ctx, 2), kExpectedStack,
+                     "automatic main stack $sp must match the kernel placement");
+
+            // Regression (MOH:Vanguard, SLUS_215.97): the game links a static
+            // arena that ends at 0x1FD81C0. Placing the automatic stack at
+            // PS2_RAM_SIZE - stack_size (0x1FD8000) put the live init frames
+            // inside that arena, so the game's 0x10200-byte zero-fill smashed
+            // its own saved $ra; the main thread then went dormant with pc=0
+            // and the boot stalled. The kernel $sp sits near the region
+            // top, clear of that arena.
+            t.IsTrue(kExpectedStack > PS2_RAM_SIZE - kMainStackSize,
+                     "kernel $sp must sit above the old base-as-$sp placement");
+            // #359: async callback stacks are carved below the recorded
+            // base, never on top of the live main stack (Buzz! PAL).
+            const uint32_t callbackTop = env.runtime.reserveAsyncCallbackStack(0x4000u, 16u);
+            t.IsTrue(callbackTop != 0u && callbackTop <= kExpectedBase,
+                     "callback stacks must be carved below the kernel stack base");
+        });
+
         tc.Run("EE thread syscalls return the thread id or status like the real kernel", [](TestCase &t)
         {
             // Expected values come from ps2autotests tests/kernel/ee/thread/*.expected (real hardware).
@@ -1248,9 +1281,14 @@ void register_ps2_runtime_kernel_tests()
         tc.Run("SetupThread exposes stable main stack metadata through ReferThreadStatus", [](TestCase &t)
         {
             TestEnv env;
-            constexpr uint32_t kInitialLoaderSp = PS2_RAM_SIZE - 0x10u;
+            constexpr uint32_t kInitialLoaderSp = PS2_RAM_SIZE - 0x100u;
             constexpr uint32_t kMainStackSize = 0x00020000u;
-            constexpr uint32_t kExpectedStack = PS2_RAM_SIZE - kMainStackSize;
+            constexpr uint32_t kAnchorSp = 0x01FFED60u; // RAM - 0x1000 - 0x2A0
+            // stack=-1, size 0x20000 is Buzz! PAL's crt0 shape: the real
+            // EE kernel records base 0x01FDF000 (= RAM - 0x1000 - size)
+            // and starts $sp at 0x01FFED60 (region end - 0x2A0), measured
+            // from PCSX2 save states by @alexandrepa.
+            constexpr uint32_t kExpectedBase = 0x01FDF000u;
             constexpr uint32_t kMainGp = 0x0036A7F0u;
 
             env.ctx.pc = 0x00100000u;
@@ -1260,28 +1298,37 @@ void register_ps2_runtime_kernel_tests()
             setRegU32(env.ctx, 6, kMainStackSize);
             t.IsTrue(callSyscall(0x3Cu, env.rdram.data(), &env.ctx, &env.runtime),
                      "SetupThread syscall should dispatch");
-            t.Equals(::getRegU32(&env.ctx, 2), kExpectedStack,
-                     "automatic main stack should start below the reserved top-of-RDRAM area");
+            t.Equals(::getRegU32(&env.ctx, 2), kAnchorSp,
+                     "automatic main stack $sp should match the kernel placement");
 
             // ReferThreadStatus can be called after many nested frames have moved $sp.
-            // It must report the initial stack recorded by SetupThread, not this live snapshot.
-            constexpr uint32_t kTransientSp = kExpectedStack - 0x80u;
-            setRegU32(env.ctx, 29, kTransientSp);
-            setRegU32(env.ctx, 4, 0u);
-            setRegU32(env.ctx, 5, K_STATUS_ADDR);
-            t.IsTrue(callSyscall(0x30u, env.rdram.data(), &env.ctx, &env.runtime),
-                     "ReferThreadStatus syscall should dispatch");
-            t.Equals(getRegS32(env.ctx, 2), THS_RUN, "ReferThreadStatus should accept the current-thread id alias");
+            // It must report the stack region recorded by SetupThread, not a live snapshot.
+            auto referAt = [&](uint32_t transientSp)
+            {
+                setRegU32(env.ctx, 29, transientSp);
+                setRegU32(env.ctx, 4, 0u);
+                setRegU32(env.ctx, 5, K_STATUS_ADDR);
+                t.IsTrue(callSyscall(0x30u, env.rdram.data(), &env.ctx, &env.runtime),
+                         "ReferThreadStatus syscall should dispatch");
+                t.Equals(getRegS32(env.ctx, 2), THS_RUN, "ReferThreadStatus should accept the current-thread id alias");
+                EeThreadStatusAbi status{};
+                std::memcpy(&status, env.rdram.data() + K_STATUS_ADDR, sizeof(status));
+                return status;
+            };
 
-            EeThreadStatusAbi status{};
-            std::memcpy(&status, env.rdram.data() + K_STATUS_ADDR, sizeof(status));
-            t.Equals(status.stack, kExpectedStack,
-                     "main thread status must expose SetupThread's stable initial stack");
-            t.Equals(status.stack_size, static_cast<int32_t>(kMainStackSize),
+            const EeThreadStatusAbi first = referAt(kAnchorSp - 0x80u);
+            const EeThreadStatusAbi second = referAt(kAnchorSp - 0x40u);
+            t.Equals(first.stack, kExpectedBase,
+                     "main thread status must expose the kernel-recorded stack base");
+            t.Equals(second.stack, kExpectedBase,
+                     "repeated ReferThreadStatus calls must return the same stable base at any live $sp");
+            t.Equals(first.stack_size, static_cast<int32_t>(kMainStackSize),
                      "main thread status must preserve SetupThread's stack size");
-            t.Equals(status.gp_reg, kMainGp,
+            t.Equals(static_cast<uint32_t>(first.stack) + static_cast<uint32_t>(first.stack_size), PS2_RAM_SIZE - 0x1000u,
+                     "base + size must reconstruct the region end, 4 KiB below the top of RAM");
+            t.Equals(first.gp_reg, kMainGp,
                      "main thread status must preserve SetupThread's global pointer");
-            t.IsTrue(status.stack != kInitialLoaderSp && status.stack != kTransientSp,
+            t.IsTrue(first.stack != kInitialLoaderSp && first.stack != kAnchorSp - 0x80u && first.stack != kAnchorSp - 0x40u,
                      "main thread status must never expose a live stack-pointer snapshot");
         });
 

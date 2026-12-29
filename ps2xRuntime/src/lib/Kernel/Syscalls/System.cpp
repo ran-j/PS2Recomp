@@ -494,9 +494,20 @@ namespace ps2_syscalls
             if (stackSizeSigned > 0)
             {
                 const uint32_t requestedSize = static_cast<uint32_t>(stackSizeSigned);
-                if (requestedSize < PS2_RAM_SIZE)
+                if (requestedSize < PS2_RAM_SIZE - 0x1000u)
                 {
-                    sp = PS2_RAM_SIZE - requestedSize;
+                    // Kernel placement for the automatic stack (measured from
+                    // PCSX2 save states of Buzz! PAL, real EE kernel, via
+                    // @alexandrepa): the region ends 4 KiB below the top of
+                    // RDRAM, i.e. base = RAM - 0x1000 - size, and the initial
+                    // $sp starts 0x2A0 below that end. Returning the base
+                    // itself as $sp (the old RAM - size) put the live frames
+                    // at the bottom of the region -- inside MOH:Vanguard's
+                    // static arena (ends 0x1FD81C0), whose zero-fill smashed
+                    // the saved $ra chain -- and, since #359 reserves async
+                    // callback stacks right below the recorded base, on top
+                    // of the live main stack in Buzz!.
+                    sp = PS2_RAM_SIZE - 0x1000u - 0x2A0u;
                 }
                 else
                 {
@@ -523,7 +534,14 @@ namespace ps2_syscalls
         sp &= ~0xFu;
         if (stack == 0xFFFFFFFFu)
         {
-            initialStack = sp;
+            // stack=-1 means kernel-managed: record the region BASE the
+            // kernel records (RAM - 0x1000 - size), not the initial $sp.
+            // `stack` is a base everywhere else in the ABI (CreateThread
+            // passes the low address, ReferThreadStatus reports the
+            // allocation's lower bound).
+            initialStack = (stackSize != 0u && stackSize < PS2_RAM_SIZE - 0x1000u)
+                               ? PS2_RAM_SIZE - 0x1000u - stackSize
+                               : 0u;
         }
         else if (stack != 0u)
         {
@@ -534,8 +552,11 @@ namespace ps2_syscalls
         if (stack != 0u && stackSize != 0u && stackSize < PS2_RAM_SIZE)
         {
             // crt0 often places the main stack in the top of RAM, where callback stacks are carved from.
-            const uint32_t stackBase = stack == 0xFFFFFFFFu ? PS2_RAM_SIZE - stackSize : stack;
-            runtime->excludeAsyncCallbackStackRange(stackBase, stackBase + stackSize);
+            const uint32_t stackBase = stack == 0xFFFFFFFFu ? initialStack : stack;
+            if (stackBase != 0u)
+            {
+                runtime->excludeAsyncCallbackStackRange(stackBase, stackBase + stackSize);
+            }
         }
         setReturnU32(ctx, sp);
     }
