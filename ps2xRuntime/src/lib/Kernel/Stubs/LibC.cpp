@@ -730,11 +730,15 @@ namespace ps2_stubs
 
         if (hostPath && hostMode)
         {
-            // TODO: Add translation for PS2 paths like mc0:, host:, cdrom:, etc.
-            // treating as direct host path
+            // The game's string is a PS2 path: it resolves in the same folders as fioOpen.
             RUNTIME_LOG("ps2_stub fopen: path='" << hostPath << "', mode='" << hostMode << "'");
-            FILE *fp = ::fopen(hostPath, hostMode);
-            if (fp)
+            const PS2Runtime::IoPaths &paths = PS2Runtime::getIoPaths();
+            std::filesystem::path resolved;
+            if (!runtime || !runtime->vfs().resolveHostPath(hostPath, {paths.hostRoot, paths.cdRoot, paths.mcRoot}, resolved))
+            {
+                RUNTIME_LOG("  -> no host file for this path");
+            }
+            else if (FILE *fp = ::fopen(resolved.string().c_str(), hostMode))
             {
                 std::lock_guard<std::mutex> lock(g_file_mutex);
                 file_handle = generate_file_handle();

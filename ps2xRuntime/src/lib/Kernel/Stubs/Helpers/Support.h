@@ -330,6 +330,13 @@ namespace
             g_lastCdError = -1;
             return false;
         }
+        std::filesystem::path inside;
+        if (!ps2x::safeRelativePath(normalizeCdPathNoPrefix(ps2Path), inside))
+        {
+            ps2x::reportRefusedGuestPath(ps2Path);
+            g_lastCdError = -1;
+            return false;
+        }
 
         auto existing = g_cdFilesByKey.find(key);
         if (existing != g_cdFilesByKey.end())

@@ -1,6 +1,8 @@
 #include "Common.h"
 #include "MemoryCard.h"
 
+#include <optional>
+
 namespace ps2_stubs
 {
     namespace
@@ -204,9 +206,14 @@ namespace ps2_stubs
             return joined;
         }
 
-        std::string normalizeGuestMcPathLocked(int32_t port, std::string path)
+        // A guest path from the card's root, or nothing when it points outside the
+        // card. Callers then answer kMcResultNoEntry.
+        std::optional<std::string> normalizeGuestMcPathLocked(int32_t port, const std::string &guestPath)
         {
+            std::string path = guestPath;
             std::replace(path.begin(), path.end(), '\\', '/');
+            // `//server/share` is a PC network path.
+            bool outside = path.rfind("//", 0) == 0;
             const std::string lower = toLowerAscii(path);
             if (lower.rfind("mc0:", 0) == 0 || lower.rfind("mc1:", 0) == 0)
             {
@@ -220,6 +227,8 @@ namespace ps2_stubs
                 parts = splitMcPathComponents(g_mcPorts[static_cast<size_t>(port)].currentDir);
             }
 
+            // `..` at the root stays at the root; naming something after it is refused.
+            bool aboveRoot = false;
             for (const std::string &part : splitMcPathComponents(path))
             {
                 if (part.empty() || part == ".")
@@ -233,13 +242,25 @@ namespace ps2_stubs
                     {
                         parts.pop_back();
                     }
+                    else
+                    {
+                        aboveRoot = true;
+                    }
                     continue;
                 }
 
+                outside = outside || aboveRoot;
                 parts.push_back(part);
             }
 
-            return joinMcPathComponents(parts);
+            const std::string joined = joinMcPathComponents(parts);
+            std::filesystem::path relative;
+            if (outside || !ps2x::safeRelativePath(std::string_view(joined).substr(1), relative))
+            {
+                ps2x::reportRefusedGuestPath(guestPath);
+                return std::nullopt;
+            }
+            return joined;
         }
 
         std::filesystem::path guestMcPathToHostPath(int32_t port, const std::string &guestPath)
@@ -538,15 +559,13 @@ namespace ps2_stubs
                 else
                 {
                     ensureMcRootExists(port);
-                    const std::string resolvedDir =
+                    const std::optional<std::string> resolvedDir =
                         requestedDir.empty() ? state.currentDir : normalizeGuestMcPathLocked(port, requestedDir);
-                    const std::filesystem::path hostDir = guestMcPathToHostPath(port, resolvedDir);
                     std::error_code ec;
-                    if (std::filesystem::exists(hostDir, ec) && !ec &&
-                        std::filesystem::is_directory(hostDir, ec))
+                    if (resolvedDir && std::filesystem::is_directory(guestMcPathToHostPath(port, *resolvedDir), ec) && !ec)
                     {
-                        state.currentDir = resolvedDir;
-                        currentDir = resolvedDir;
+                        state.currentDir = *resolvedDir;
+                        currentDir = *resolvedDir;
                         result = kMcResultSucceed;
                     }
                 }
@@ -599,10 +618,10 @@ namespace ps2_stubs
                 }
                 else
                 {
-                    const std::string guestPath = normalizeGuestMcPathLocked(port, path);
-                    if (guestPath != "/")
+                    const std::optional<std::string> guestPath = normalizeGuestMcPathLocked(port, path);
+                    if (guestPath && *guestPath != "/")
                     {
-                        const std::filesystem::path hostPath = guestMcPathToHostPath(port, guestPath);
+                        const std::filesystem::path hostPath = guestMcPathToHostPath(port, *guestPath);
                         std::error_code ec;
                         if (std::filesystem::exists(hostPath, ec) && !ec)
                         {
@@ -713,11 +732,11 @@ namespace ps2_stubs
                 {
                     result = kMcResultNoFormat;
                 }
-                else
+                else if (const std::optional<std::string> query =
+                             normalizeGuestMcPathLocked(port, rawPath.empty() ? "." : rawPath))
                 {
                     ensureMcRootExists(port);
-                    const std::string guestQuery =
-                        normalizeGuestMcPathLocked(port, rawPath.empty() ? "." : rawPath);
+                    const std::string &guestQuery = *query;
                     const bool hasWildcard =
                         guestQuery.find('*') != std::string::npos || guestQuery.find('?') != std::string::npos;
 
@@ -952,11 +971,10 @@ namespace ps2_stubs
                 {
                     result = kMcResultNoFormat;
                 }
-                else
+                else if (const std::optional<std::string> guestPath = normalizeGuestMcPathLocked(port, path))
                 {
                     ensureMcRootExists(port);
-                    const std::string guestPath = normalizeGuestMcPathLocked(port, path);
-                    const std::filesystem::path hostPath = guestMcPathToHostPath(port, guestPath);
+                    const std::filesystem::path hostPath = guestMcPathToHostPath(port, *guestPath);
                     std::error_code ec;
                     if (std::filesystem::exists(hostPath, ec) && !ec)
                     {
@@ -997,14 +1015,13 @@ namespace ps2_stubs
                 {
                     result = kMcResultNoFormat;
                 }
-                else
+                else if (const std::optional<std::string> guestPath = normalizeGuestMcPathLocked(port, path))
                 {
-                    const std::string guestPath = normalizeGuestMcPathLocked(port, path);
-                    const std::filesystem::path hostPath = guestMcPathToHostPath(port, guestPath);
+                    const std::filesystem::path hostPath = guestMcPathToHostPath(port, *guestPath);
                     std::error_code ec;
                     const bool create = (flags & PS2_FIO_O_CREAT) != 0u;
                     const bool exists = std::filesystem::exists(hostPath, ec) && !ec;
-                    if (guestPath == "/")
+                    if (*guestPath == "/")
                     {
                         result = kMcResultDeniedPermit;
                     }
@@ -1100,16 +1117,19 @@ namespace ps2_stubs
                 }
                 else
                 {
-                    const std::filesystem::path oldHostPath =
-                        guestMcPathToHostPath(port, normalizeGuestMcPathLocked(port, oldPath));
-                    const std::filesystem::path newHostPath =
-                        guestMcPathToHostPath(port, normalizeGuestMcPathLocked(port, newPath));
-                    std::error_code ec;
-                    if (std::filesystem::exists(oldHostPath, ec) && !ec &&
-                        std::filesystem::exists(newHostPath.parent_path(), ec) && !ec)
+                    const std::optional<std::string> from = normalizeGuestMcPathLocked(port, oldPath);
+                    const std::optional<std::string> to = normalizeGuestMcPathLocked(port, newPath);
+                    if (from && to)
                     {
-                        std::filesystem::rename(oldHostPath, newHostPath, ec);
-                        result = ec ? kMcResultDeniedPermit : kMcResultSucceed;
+                        const std::filesystem::path oldHostPath = guestMcPathToHostPath(port, *from);
+                        const std::filesystem::path newHostPath = guestMcPathToHostPath(port, *to);
+                        std::error_code ec;
+                        if (std::filesystem::exists(oldHostPath, ec) && !ec &&
+                            std::filesystem::exists(newHostPath.parent_path(), ec) && !ec)
+                        {
+                            std::filesystem::rename(oldHostPath, newHostPath, ec);
+                            result = ec ? kMcResultDeniedPermit : kMcResultSucceed;
+                        }
                     }
                 }
             }
@@ -1173,12 +1193,10 @@ namespace ps2_stubs
                 {
                     result = kMcResultNoFormat;
                 }
-                else
+                else if (const std::optional<std::string> guestPath = normalizeGuestMcPathLocked(port, path))
                 {
-                    const std::filesystem::path hostPath =
-                        guestMcPathToHostPath(port, normalizeGuestMcPathLocked(port, path));
                     std::error_code ec;
-                    if (std::filesystem::exists(hostPath, ec) && !ec)
+                    if (std::filesystem::exists(guestMcPathToHostPath(port, *guestPath), ec) && !ec)
                     {
                         result = kMcResultSucceed;
                     }

@@ -15,6 +15,15 @@
 
 class PS2RomDevice;
 
+namespace ps2x
+{
+    // The part of a guest path after its device, as a path that stays inside the
+    // folder it is joined to. False when it could leave that folder.
+    [[nodiscard]] bool safeRelativePath(std::string_view suffix, std::filesystem::path &relative);
+    // Logs a guest path the runtime won't follow, once for each path.
+    void reportRefusedGuestPath(std::string_view guestPath);
+}
+
 struct PS2VfsMounts
 {
     std::filesystem::path hostRoot;

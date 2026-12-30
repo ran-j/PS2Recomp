@@ -4,11 +4,14 @@
 #include "runtime/ps2_rom_device.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <iostream>
 #include <limits>
+#include <unordered_set>
 #include <utility>
 
 namespace
@@ -132,17 +135,29 @@ namespace
         return "rb";
     }
 
-    bool safeRelativePath(std::string_view suffix, std::filesystem::path &relative)
+    // Windows reads these names as devices, in any folder.
+    bool isDeviceName(const std::string &part)
     {
-        relative = std::filesystem::path(suffix).lexically_normal();
-        if (relative.is_absolute() || relative.has_root_name())
-            return false;
-        for (const auto &part : relative)
-        {
-            if (part == "..")
-                return false;
-        }
-        return true;
+        std::string stem = part.substr(0, part.find_first_of(".:"));
+        while (!stem.empty() && stem.back() == ' ')
+            stem.pop_back();
+        std::transform(stem.begin(), stem.end(), stem.begin(), [](unsigned char ch)
+                       { return static_cast<char>(std::toupper(ch)); });
+        if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL")
+            return true;
+        return stem.size() == 4u && (stem.starts_with("COM") || stem.starts_with("LPT")) &&
+               stem[3] >= '1' && stem[3] <= '9';
+    }
+
+    bool leavesFolder(const std::string &part)
+    {
+        // A drive (`C:`, `C:x`) restarts a path at another root.
+        if (part.size() >= 2u && std::isalpha(static_cast<unsigned char>(part[0])) && part[1] == ':')
+            return true;
+        // `..`, and the spellings Windows can trim down to it.
+        if (!part.empty() && part != "." && part.find_first_not_of(". ") == std::string::npos)
+            return true;
+        return isDeviceName(part);
     }
 
     std::time_t toTimeT(std::filesystem::file_time_type value)
@@ -152,14 +167,60 @@ namespace
     }
 }
 
+namespace ps2x
+{
+    bool safeRelativePath(std::string_view suffix, std::filesystem::path &relative)
+    {
+        relative.clear();
+        const std::filesystem::path path(suffix);
+        if (path.has_root_path())
+            return false;
+        relative = path.lexically_normal();
+        // Normalising can move a drive to the front: `a/../C:/x`.
+        if (relative.has_root_path())
+            return false;
+        for (const auto &part : relative)
+        {
+            if (leavesFolder(part.string()))
+                return false;
+        }
+        return true;
+    }
+
+    void reportRefusedGuestPath(std::string_view guestPath)
+    {
+        // A game chooses these, so both the list and each line are bounded.
+        constexpr size_t kListedPaths = 256u;
+        constexpr size_t kShownBytes = 512u;
+        static std::mutex mutex;
+        static std::unordered_set<std::string> listed;
+
+        if (guestPath.empty())
+            return;
+        const std::lock_guard<std::mutex> lock(mutex);
+        if (listed.size() > kListedPaths || !listed.emplace(guestPath).second)
+            return;
+        if (listed.size() > kListedPaths)
+        {
+            std::cerr << "[ps2x:path-refused] further refused paths are not listed" << std::endl;
+            return;
+        }
+
+        std::string shown(guestPath.substr(0, kShownBytes));
+        for (char &ch : shown)
+        {
+            if (ch < 0x20 || ch > 0x7E || ch == '"')
+                ch = '?';
+        }
+        std::cerr << "[ps2x:path-refused] path=\"" << shown << "\"" << std::endl;
+    }
+}
+
 PS2Vfs::~PS2Vfs() = default;
 
 int32_t PS2Vfs::open(std::string_view path, uint32_t flags, const PS2VfsMounts &mounts, const PS2RomDevice &rom)
 {
     const ps2x::iop::ParsedPs2Path parsed = ps2x::iop::parsePs2Path(path);
-    if (!parsed)
-        return -1;
-
     std::unique_ptr<IPS2OpenFile> file;
     if (parsed.device == ps2x::iop::Ps2PathDevice::Rom0)
     {
@@ -236,8 +297,6 @@ bool PS2Vfs::stat(std::string_view path, const PS2VfsMounts &mounts, const PS2Ro
 {
     result = {};
     const ps2x::iop::ParsedPs2Path parsed = ps2x::iop::parsePs2Path(path);
-    if (!parsed)
-        return false;
     if (parsed.device == ps2x::iop::Ps2PathDevice::Rom0)
     {
         if (!rom.fileSize(parsed.path, result.size))
@@ -271,13 +330,8 @@ bool PS2Vfs::resolveHostPath(std::string_view path, const PS2VfsMounts &mounts, 
 {
     result.clear();
     const ps2x::iop::ParsedPs2Path parsed = ps2x::iop::parsePs2Path(path);
-    if (!parsed || parsed.device == ps2x::iop::Ps2PathDevice::Rom0)
+    if (parsed.device == ps2x::iop::Ps2PathDevice::Rom0)
         return false;
-    if (parsed.device == ps2x::iop::Ps2PathDevice::NativeHost)
-    {
-        result = std::filesystem::path(parsed.path).lexically_normal();
-        return !result.empty();
-    }
 
     std::filesystem::path base;
     switch (parsed.device)
@@ -292,10 +346,17 @@ bool PS2Vfs::resolveHostPath(std::string_view path, const PS2VfsMounts &mounts, 
         base = mounts.memoryCard0Root;
         break;
     default:
+        // A PC path, or a device this runtime doesn't have.
+        ps2x::reportRefusedGuestPath(path);
         return false;
     }
     std::filesystem::path relative;
-    if (base.empty() || !safeRelativePath(parsed.path, relative))
+    if (!ps2x::safeRelativePath(parsed.path, relative))
+    {
+        ps2x::reportRefusedGuestPath(path);
+        return false;
+    }
+    if (base.empty())
         return false;
     result = (base / relative).lexically_normal();
     return true;
