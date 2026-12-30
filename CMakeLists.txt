@@ -79,11 +79,16 @@ if(PS2X_IS_ARM_TARGET)
     endif()
 endif()
 
-# The runtime and recompiler use SSE4.1 intrinsics (e.g. _mm_extract_epi64).
-# MSVC accepts them as is; GCC and Clang need the target enabled, or the build
-# fails with "inlining failed ... target specific option mismatch".
-if(NOT PS2X_IS_ARM_TARGET AND NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
-    add_compile_options(-msse4.1)
+# The runtime and recompiler use SSE4.1 intrinsics (e.g. _mm_extract_epi64,
+# _mm_blendv_ps, _mm_mullo_epi32). Real cl.exe accepts them as is; GCC, Clang,
+# and clang-cl need SSE4.1 enabled explicitly, or the build fails with
+# "inlining failed ... target specific option mismatch" / "requires target feature 'sse4.1'".
+if(NOT PS2X_IS_ARM_TARGET AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+        add_compile_options(/clang:-msse4.1)
+    elseif(NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        add_compile_options(-msse4.1)
+    endif()
 endif()
 
 if(PS2X_BUILD_RECOMP)
