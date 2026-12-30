@@ -2376,6 +2376,7 @@ struct GSCpuBackend::PixelPipeline
     std::vector<UndoEntry> *undo = nullptr;
     const std::bitset<512> *undoPages = nullptr;
     uint32_t primitive = 0;
+    int scanSkip = -1; // SCANMSK: the row parity that is never drawn (2: even, 3: odd), -1 none
 };
 
 void GSCpuBackend::WritePixel(const GSDrawState &state, int x, int y, int z, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t fog)
@@ -2473,6 +2474,8 @@ PS2_FORCE_INLINE bool GSCpuBackend::WritePixelFor(const PixelPipeline &pipe, int
     const GSDrawState &state = *pipe.state;
     const auto &ctx = state.context;
     if (x < ctx.scissor.x0 || x > ctx.scissor.x1 || y < ctx.scissor.y0 || y > ctx.scissor.y1)
+        return false;
+    if ((y & 1) == pipe.scanSkip)
         return false;
 
     if (pipe.fge)
@@ -2707,7 +2710,7 @@ uint32_t GSCpuBackend::WriteSpanFor(const PixelPipeline &pipe, int y, SpanPixels
     const u32 fbp = pipe.fbp;
     const u32 fbw = pipe.fbw;
     const u32 zbp = pipe.zbp;
-    const bool rowInScissor = y >= ctx.scissor.y0 && y <= ctx.scissor.y1;
+    const bool rowInScissor = y >= ctx.scissor.y0 && y <= ctx.scissor.y1 && (y & 1) != pipe.scanSkip;
 
     uint32_t frameOff[SpanPixels::kMax];
     uint32_t depthOff[SpanPixels::kMax];
@@ -2946,6 +2949,8 @@ GSCpuBackend::PixelPipeline GSCpuBackend::MakePixelPipeline(const GSDrawState &s
     pipe.fix = static_cast<uint8_t>((alphaReg >> 32) & 0xFF);
     pipe.frameOffset = GSMem::TargetPixelOffset(pipe.fpsm);
     pipe.depthOffset = GSMem::TargetPixelOffset(pipe.zpsm);
+    const uint32_t scanmsk = static_cast<uint32_t>(state.scanmsk & 3u);
+    pipe.scanSkip = scanmsk == 2u ? 0 : (scanmsk == 3u ? 1 : -1);
     return pipe;
 }
 
