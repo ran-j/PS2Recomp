@@ -300,9 +300,9 @@ namespace ps2x::iop::detail
 
     bool IopModuleLoader::readWholeHostFile(IopHost &host, std::string_view guestPath, std::vector<uint8_t> &bytes)
     {
+        // No translation means refused: the guest's own string is never a PC path.
         const std::string translated = host.translateGuestPath(guestPath);
-        const std::string_view path = translated.empty() ? guestPath : std::string_view(translated);
-        const uint64_t handle = host.openHostFile(path);
+        const uint64_t handle = translated.empty() ? 0u : host.openHostFile(translated);
         if (handle == 0u)
             return false;
 

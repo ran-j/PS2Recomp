@@ -113,18 +113,19 @@ inline std::string translatePs2Path(const char *ps2Path)
     }
 
     const ps2x::iop::ParsedPs2Path parsed = ps2x::iop::parsePs2Path(ps2Path);
-    if (!parsed)
-    {
-        return {};
-    }
 
     auto resolveWithBase = [&](const std::filesystem::path &base, const std::string &suffix) -> std::string
     {
-        const std::string normalizedSuffix = normalizePs2PathSuffix(suffix);
-        std::filesystem::path resolved = base;
-        if (!normalizedSuffix.empty())
+        std::filesystem::path relative;
+        if (!ps2x::safeRelativePath(normalizePs2PathSuffix(suffix), relative))
         {
-            resolved /= std::filesystem::path(normalizedSuffix);
+            ps2x::reportRefusedGuestPath(ps2Path);
+            return {};
+        }
+        std::filesystem::path resolved = base;
+        if (!relative.empty())
+        {
+            resolved /= relative;
         }
         return resolved.lexically_normal().string();
     };
@@ -137,9 +138,11 @@ inline std::string translatePs2Path(const char *ps2Path)
         return resolveWithBase(getConfiguredCdRoot(), parsed.path);
     case ps2x::iop::Ps2PathDevice::MemoryCard0:
         return resolveWithBase(getConfiguredMcRoot(), parsed.path);
-    case ps2x::iop::Ps2PathDevice::NativeHost:
-        return std::filesystem::path(parsed.path).lexically_normal().string();
+    case ps2x::iop::Ps2PathDevice::Rom0:
+        return {};
     default:
+        // A PC path, or a device this runtime doesn't have.
+        ps2x::reportRefusedGuestPath(ps2Path);
         return {};
     }
 }

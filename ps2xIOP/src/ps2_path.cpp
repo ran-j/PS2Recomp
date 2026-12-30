@@ -84,6 +84,12 @@ namespace ps2x::iop
             result.device = Ps2PathDevice::NativeHost;
             result.deviceName = "native";
         }
+        else if (value.size() > 1u && (value[0] == '/' || value[0] == '\\') && (value[1] == '/' || value[1] == '\\'))
+        {
+            // `//server/share` or `\\?\C:`: a PC network or device path, not a disc path.
+            result.device = Ps2PathDevice::NativeHost;
+            result.deviceName = "native";
+        }
         else if (value.find(':') != std::string_view::npos)
         {
             // TODO maybe log an error here, but don't fail the parse. This is a non-standard device name.
