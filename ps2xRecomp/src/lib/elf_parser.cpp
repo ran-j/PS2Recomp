@@ -2697,6 +2697,7 @@ namespace ps2recomp
 
                     symbol.isImported = section_index == ELFIO::SHN_UNDEF;
                     symbol.isExported = (!symbol.isImported && bind == ELFIO::STB_GLOBAL);
+                    symbol.isLocal = (!symbol.isImported && bind == ELFIO::STB_LOCAL);
 
                     m_symbols.push_back(symbol);
                 }

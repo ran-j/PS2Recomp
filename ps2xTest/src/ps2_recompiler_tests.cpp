@@ -371,6 +371,60 @@ static bool writeMinimalMipsElfWithUnmappedEntryHint(const std::filesystem::path
     return writer.save(elfPath.string());
 }
 
+static bool writeMinimalMipsElfWithLocalStubNamedFunction(const std::filesystem::path &elfPath)
+{
+    ELFIO::elfio writer;
+    writer.create(ELFIO::ELFCLASS32, ELFIO::ELFDATA2LSB);
+    writer.set_os_abi(ELFIO::ELFOSABI_NONE);
+    writer.set_type(ELFIO::ET_EXEC);
+    writer.set_machine(ELFIO::EM_MIPS);
+    writer.set_entry(0x00100000u);
+
+    ELFIO::section *text = writer.sections.add(".text");
+    text->set_type(ELFIO::SHT_PROGBITS);
+    text->set_flags(ELFIO::SHF_ALLOC | ELFIO::SHF_EXECINSTR);
+    text->set_addr_align(4);
+    text->set_address(0x00100000u);
+    const std::array<uint32_t, 6> textWords = {
+        0x03E00008u, 0x00000000u, // ee_entry
+        0x03E00008u, 0x00000000u, // static _sceFsSemInit: the game's own helper
+        0x03E00008u, 0x00000000u, // global scePadRead: the SDK function
+    };
+    text->set_data(reinterpret_cast<const char *>(textWords.data()),
+                   static_cast<ELFIO::Elf_Word>(textWords.size() * sizeof(uint32_t)));
+
+    ELFIO::section *strtab = writer.sections.add(".strtab");
+    strtab->set_type(ELFIO::SHT_STRTAB);
+    strtab->set_addr_align(1);
+
+    ELFIO::section *symtab = writer.sections.add(".symtab");
+    symtab->set_type(ELFIO::SHT_SYMTAB);
+    symtab->set_info(2);
+    symtab->set_link(strtab->get_index());
+    symtab->set_addr_align(4);
+    symtab->set_entry_size(writer.get_default_entry_size(ELFIO::SHT_SYMTAB));
+
+    ELFIO::symbol_section_accessor symbols(writer, symtab);
+    ELFIO::string_section_accessor strings(strtab);
+    symbols.add_symbol(strings, "", 0, 0,
+                       ELFIO::STB_LOCAL, ELFIO::STT_NOTYPE, 0, ELFIO::SHN_UNDEF);
+    // _sceFsSemInit resolves to the call-list entry sceFsSemInit through the leading-underscore alias.
+    symbols.add_symbol(strings, "_sceFsSemInit", 0x00100008u, 8u,
+                       ELFIO::STB_LOCAL, ELFIO::STT_FUNC, 0, text->get_index());
+    symbols.add_symbol(strings, "ee_entry", 0x00100000u, 8u,
+                       ELFIO::STB_GLOBAL, ELFIO::STT_FUNC, 0, text->get_index());
+    symbols.add_symbol(strings, "scePadRead", 0x00100010u, 8u,
+                       ELFIO::STB_GLOBAL, ELFIO::STT_FUNC, 0, text->get_index());
+
+    ELFIO::segment *textSegment = writer.segments.add();
+    textSegment->set_type(ELFIO::PT_LOAD);
+    textSegment->set_flags(ELFIO::PF_R | ELFIO::PF_X);
+    textSegment->set_align(0x1000);
+    textSegment->add_section_index(text->get_index(), text->get_addr_align());
+
+    return writer.save(elfPath.string());
+}
+
 static bool writeMinimalMipsElfWithStandaloneEntryBlock(const std::filesystem::path &elfPath)
 {
     ELFIO::elfio writer;
@@ -1690,6 +1744,33 @@ void register_ps2_recompiler_tests()
                          "synthesized entry address should be registered for guest dispatch");
                 t.IsTrue(recompiler.reportCounters().additionalEntryPoints >= 1u,
                          "synthesized entry should be visible in the report");
+            }
+
+            std::error_code removeError;
+            std::filesystem::remove_all(tempRoot, removeError);
+        });
+
+        tc.Run("static functions are not stubbed by runtime call list name", [](TestCase &t) {
+            const std::string uniqueSuffix =
+                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+            const std::filesystem::path tempRoot =
+                std::filesystem::temp_directory_path() / ("ps2recomp-local-stub-name-" + uniqueSuffix);
+            const std::filesystem::path elfPath = tempRoot / "local-stub-name.elf";
+            const std::filesystem::path configPath = tempRoot / "local-stub-name.toml";
+            const std::filesystem::path outputPath = tempRoot / "output";
+            std::filesystem::create_directories(tempRoot);
+
+            const bool elfWritten = writeMinimalMipsElfWithLocalStubNamedFunction(elfPath);
+            const bool configWritten = writeRecompilerTestConfig(configPath, elfPath, outputPath, {});
+            t.IsTrue(elfWritten && configWritten, "local stub-name regression inputs should be generated");
+
+            if (elfWritten && configWritten)
+            {
+                PS2Recompiler recompiler(configPath.string());
+                t.IsTrue(recompiler.initialize(), "local stub-name config should initialize");
+                t.IsTrue(recompiler.recompile(), "local stub-name config should recompile");
+                t.Equals(recompiler.reportCounters().functionsStubbed, static_cast<size_t>(1u),
+                         "only the global SDK-named function should be stubbed by name");
             }
 
             std::error_code removeError;

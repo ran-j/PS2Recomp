@@ -76,6 +76,7 @@ namespace ps2recomp
         std::unordered_map<uint32_t, std::string> m_stubHandlerBindingsByStart;
         std::unordered_set<uint32_t> m_entryPointHintStarts;
         std::unordered_set<uint32_t> m_correctnessCriticalFunctionStarts;
+        std::unordered_map<uint32_t, std::vector<std::string>> m_localFunctionNamesByStart;
         std::map<uint32_t, std::string> m_generatedStubs;
         std::unordered_map<uint32_t, std::string> m_functionRenames;
         std::unordered_map<uint32_t, std::vector<uint32_t>> m_resumeEntryTargetsByOwner;
@@ -85,6 +86,7 @@ namespace ps2recomp
         void discoverAdditionalEntryPoints();
         bool shouldSkipFunction(const Function &function) const;
         bool isStubFunction(const Function &function) const;
+        bool isLocalFunction(const Function &function) const;
         bool isCorrectnessCriticalFunction(const Function &function) const;
         bool hasResolvedStubHandler(const Function &function) const;
         void collectCorrectnessCriticalFunctionStarts();

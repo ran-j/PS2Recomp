@@ -109,6 +109,7 @@ namespace ps2recomp
         bool isFunction;
         bool isImported;
         bool isExported;
+        bool isLocal = false; // STB_LOCAL binding (a static function or object)
     };
 
     // Section information
