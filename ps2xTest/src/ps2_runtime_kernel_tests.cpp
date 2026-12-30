@@ -1064,6 +1064,30 @@ void register_ps2_runtime_kernel_tests()
             t.IsTrue(reent != direct, "_memalign_r should allocate a distinct block");
         });
 
+        tc.Run("libm double stubs take soft-float doubles in GPRs and return in v0", [](TestCase &t)
+        {
+            TestEnv env;
+            auto bitsOf = [](double d) { uint64_t b; std::memcpy(&b, &d, sizeof(b)); return b; };
+            auto call = [&](void (*fn)(uint8_t *, R5900Context *, PS2Runtime *), double a, double b)
+            {
+                R5900Context *ctx = &env.ctx;
+                SET_GPR_U64(ctx, 4, bitsOf(a));
+                SET_GPR_U64(ctx, 5, bitsOf(b));
+                ctx->f[0] = 0.0f;
+                fn(env.rdram.data(), ctx, &env.runtime);
+                return static_cast<uint64_t>(GPR_U64(ctx, 2));
+            };
+            t.Equals(call(ps2_stubs::pow, 2.0, 10.0), bitsOf(1024.0), "pow(2, 10)");
+            t.Equals(call(ps2_stubs::sqrt, 2.25, 0.0), bitsOf(1.5), "sqrt(2.25)");
+            t.Equals(call(ps2_stubs::floor, -1.5, 0.0), bitsOf(-2.0), "floor(-1.5)");
+            t.Equals(call(ps2_stubs::ceil, 1.25, 0.0), bitsOf(2.0), "ceil(1.25)");
+            t.Equals(call(ps2_stubs::fabs, -3.0, 0.0), bitsOf(3.0), "fabs(-3)");
+            t.Equals(call(ps2_stubs::atan2, 1.0, 1.0), bitsOf(std::atan2(1.0, 1.0)), "atan2(1, 1)");
+            t.Equals(call(ps2_stubs::sin, 0.0, 0.0), bitsOf(0.0), "sin(0)");
+            t.Equals(call(ps2_stubs::cos, 0.0, 0.0), bitsOf(1.0), "cos(0)");
+            t.Equals(call(ps2_stubs::log10, 1000.0, 0.0), bitsOf(std::log10(1000.0)), "log10(1000)");
+        });
+
         tc.Run("allocator compatibility stubs use the runtime guest heap", [](TestCase &t)
         {
             TestEnv env;
