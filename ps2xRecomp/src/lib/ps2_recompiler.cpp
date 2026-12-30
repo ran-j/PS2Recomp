@@ -965,6 +965,13 @@ namespace ps2recomp
 
             m_functions = m_elfParser->extractFunctions();
             m_symbols = m_elfParser->extractSymbols();
+            for (const auto &symbol : m_symbols)
+            {
+                if (symbol.isFunction && symbol.isLocal && symbol.size > 0u)
+                {
+                    m_localFunctionNamesByStart[symbol.address].push_back(symbol.name);
+                }
+            }
             m_sections = m_elfParser->getSections();
             m_relocations = m_elfParser->getRelocations();
             collectCorrectnessCriticalFunctionStarts();
@@ -2325,7 +2332,25 @@ namespace ps2recomp
         {
             return true;
         }
+
+        // The runtime call list is a name heuristic for SDK functions, which are global symbols.
+        // A static (STB_LOCAL) function that happens to share one of those names is the game's
+        // own code; stubbing it by name would drop its body. Config stubs above still apply.
+        if (isLocalFunction(function))
+        {
+            return false;
+        }
         return ps2_runtime_calls::isStubName(function.name);
+    }
+
+    bool PS2Recompiler::isLocalFunction(const Function &function) const
+    {
+        const auto it = m_localFunctionNamesByStart.find(function.start);
+        if (it == m_localFunctionNamesByStart.end())
+        {
+            return false;
+        }
+        return std::find(it->second.begin(), it->second.end(), function.name) != it->second.end();
     }
 
     bool PS2Recompiler::IsCorrectnessCriticalFunctionName(const std::string &name)
