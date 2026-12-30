@@ -340,5 +340,35 @@ void register_ps2_float_semantics_tests()
                 t.Equals(bitsOf(FPU_CVT_S_W(static_cast<int32_t>(c.input))), c.result, message);
             }
         });
+
+        tc.Run("a*b+c rounds the product before the add on every host", [](TestCase &t)
+        {
+            // (1 + 2^-12)^2 = 1 + 2^-11 + 2^-24 rounds to 1 + 2^-11, so a*b - (1 + 2^-11) is 0
+            // when the product is rounded first and 2^-24 when the compiler fuses it into an FMA.
+            volatile float a = floatOf(0x3F800800u);
+            volatile float b = floatOf(0x3F800800u);
+            volatile float c = floatOf(0xBF801000u);
+            const float result = a * b + c;
+            t.Equals(bitsOf(result), 0u, "a*b+c should not be contracted into a fused multiply-add");
+        });
+
+        tc.Run("SSE MINPS/MAXPS return the second operand for NaN and equal zeros", [](TestCase &t)
+        {
+            const float nan = std::numeric_limits<float>::quiet_NaN();
+            // Lanes (low to high): a = {NaN, 1, -0, +0}, b = {1, NaN, +0, -0}.
+            const __m128 a = _mm_set_ps(0.0f, -0.0f, 1.0f, nan);
+            const __m128 b = _mm_set_ps(-0.0f, 0.0f, nan, 1.0f);
+            const __m128 mins = _mm_min_ps(a, b);
+            const __m128 maxs = _mm_max_ps(a, b);
+            const uint32_t expected[4] = {bitsOf(1.0f), bitsOf(nan), bitsOf(0.0f), bitsOf(-0.0f)};
+            for (int lane = 0; lane < 4; ++lane)
+            {
+                char message[64];
+                std::snprintf(message, sizeof(message), "min lane %d", lane);
+                t.Equals(laneBits(mins, lane), expected[lane], message);
+                std::snprintf(message, sizeof(message), "max lane %d", lane);
+                t.Equals(laneBits(maxs, lane), expected[lane], message);
+            }
+        });
     });
 }

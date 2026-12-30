@@ -55,6 +55,15 @@ if(PS2X_IS_ARM_TARGET)
 
     include_directories(${sse2neon_SOURCE_DIR})
     add_compile_definitions(USE_SSE2NEON)
+    # Keep float results identical to the x86 builds:
+    # - sse2neon's default _mm_min_ps/_mm_max_ps map to NEON FMIN/FMAX, which return NaN for a NaN
+    #   operand and order -0 below +0; MINPS/MAXPS return the second operand in both cases.
+    # - GCC and Clang fuse a*b+c into one FMA on ARM (GCC by default, Clang within an
+    #   expression); x86-64 builds without -mfma round the product separately.
+    add_compile_definitions(SSE2NEON_PRECISE_MINMAX=1)
+    if(NOT MSVC)
+        add_compile_options(-ffp-contract=off)
+    endif()
 
     if(PS2X_IS_AARCH64_TARGET AND APPLE)
         # macOS ARM64 already uses optimal defaults
