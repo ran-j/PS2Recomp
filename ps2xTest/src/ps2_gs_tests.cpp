@@ -1386,6 +1386,60 @@ void register_ps2_gs_tests()
             }
         });
 
+        tc.Run("SCANMSK 2 skips even rows and 3 skips odd rows for sprites and triangles", [](TestCase &t)
+        {
+            constexpr uint32_t kFbp = 150u;
+            constexpr uint64_t kFrame =
+                (static_cast<uint64_t>(kFbp) << 0) |
+                (1ull << 16) |
+                (static_cast<uint64_t>(GS_PSM_CT32) << 24);
+            constexpr uint64_t kScissor = (7ull << 16) | (7ull << 48);
+            constexpr uint32_t kColor = 0x80405060u;
+
+            for (uint64_t prim : {static_cast<uint64_t>(GS_PRIM_SPRITE), static_cast<uint64_t>(GS_PRIM_TRIANGLE)})
+            {
+                for (uint32_t scanmsk : {0u, 1u, 2u, 3u})
+                {
+                    std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+                    GS gs;
+                    gs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
+
+                    gs.writeRegister(GS_REG_FRAME_1, kFrame);
+                    gs.writeRegister(GS_REG_ZBUF_1, 1ull << 32);
+                    gs.writeRegister(GS_REG_SCISSOR_1, kScissor);
+                    gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
+                    gs.writeRegister(GS_REG_TEST_1, 0x30000ull);
+                    gs.writeRegister(GS_REG_SCANMSK, scanmsk);
+                    gs.writeRegister(GS_REG_PRIM, prim);
+                    gs.writeRegister(GS_REG_RGBAQ, kColor);
+                    gs.writeRegister(GS_REG_XYZ2, 0ull);
+                    if (prim == GS_PRIM_SPRITE)
+                    {
+                        gs.writeRegister(GS_REG_XYZ2, (8ull << 4) | ((8ull << 4) << 16));
+                    }
+                    else
+                    {
+                        gs.writeRegister(GS_REG_XYZ2, 32ull << 4);
+                        gs.writeRegister(GS_REG_XYZ2, (32ull << 4) << 16);
+                    }
+                    gs.writeRegister(GS_REG_FINISH, 0ull);
+
+                    for (uint32_t y = 0u; y < 4u; ++y)
+                    {
+                        const bool skipped = (scanmsk == 2u && (y & 1u) == 0u) || (scanmsk == 3u && (y & 1u) == 1u);
+                        for (uint32_t x = 0u; x < 4u; ++x)
+                        {
+                            char message[96];
+                            std::snprintf(message, sizeof(message), "prim %u scanmsk %u pixel (%u,%u)",
+                                          static_cast<unsigned>(prim), scanmsk, x, y);
+                            t.Equals(readReferenceFramePSMCT32Pixel(vram, kFbp, 1u, x, y),
+                                     skipped ? 0u : kColor, message);
+                        }
+                    }
+                }
+            }
+        });
+
         tc.Run("fullscreen display copy tracks the preferred presentation source frame", [](TestCase &t)
         {
             std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
