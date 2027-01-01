@@ -72,18 +72,31 @@ namespace ps2_stubs
             return true;
         }
 
+        // VU0 macro-mode dot product of a 4-element vector with one matrix column:
+        // vmulax / vmadday / vmaddaz / vmaddw using PS2 float semantics.
+        float vuApplyColumn(const float (&m)[16], const float (&v)[4], int col)
+        {
+            const float p0 = ps2_fmul(m[col], v[0]);
+            const float p1 = ps2_fmul(m[4 + col], v[1]);
+            const float p2 = ps2_fmul(m[8 + col], v[2]);
+            const float p3 = ps2_fmul(m[12 + col], v[3]);
+            return ps2_fadd(ps2_fadd(ps2_fadd(p0, p1), p2), p3);
+        }
+
+        float vuNeg(float x)
+        {
+            return std::bit_cast<float>(std::bit_cast<uint32_t>(x) ^ PS2_FLOAT_SIGN_MASK);
+        }
+
         // Row-major matrix product: out = lhs * rhs (lhs is the left factor).
         void mulVuMatrix(const float (&lhs)[16], const float (&rhs)[16], float (&out)[16])
         {
-            std::fill(std::begin(out), std::end(out), 0.0f);
             for (int i = 0; i < 4; ++i)
             {
+                const float row[4] = {lhs[4 * i], lhs[4 * i + 1], lhs[4 * i + 2], lhs[4 * i + 3]};
                 for (int j = 0; j < 4; ++j)
                 {
-                    for (int k = 0; k < 4; ++k)
-                    {
-                        out[4 * i + j] += rhs[4 * k + j] * lhs[4 * i + k];
-                    }
+                    out[4 * i + j] = vuApplyColumn(rhs, row, j);
                 }
             }
         }
@@ -112,7 +125,12 @@ namespace ps2_stubs
             }
             const float tx = in[12], ty = in[13], tz = in[14];
             for (int col = 0; col < 3; ++col)
-                out[12 + col] = -((tx * in[4 * col]) + (ty * in[4 * col + 1]) + (tz * in[4 * col + 2]));
+            {
+                const float dot = ps2_fadd(
+                    ps2_fadd(ps2_fmul(tx, in[4 * col]), ps2_fmul(ty, in[4 * col + 1])),
+                    ps2_fmul(tz, in[4 * col + 2]));
+                out[12 + col] = vuNeg(dot);
+            }
             out[15] = in[15];
         }
 
@@ -154,14 +172,14 @@ namespace ps2_stubs
         void rotTransPersOne(const float (&m)[16], const float (&v)[4], bool fullFtoi4, int32_t (&out)[4])
         {
             float t[4];
-            t[0] = (m[0] * v[0]) + (m[4] * v[1]) + (m[8] * v[2]) + (m[12] * v[3]);
-            t[1] = (m[1] * v[0]) + (m[5] * v[1]) + (m[9] * v[2]) + (m[13] * v[3]);
-            t[2] = (m[2] * v[0]) + (m[6] * v[1]) + (m[10] * v[2]) + (m[14] * v[3]);
-            t[3] = (m[3] * v[0]) + (m[7] * v[1]) + (m[11] * v[2]) + (m[15] * v[3]);
-            const float q = (t[3] != 0.0f) ? (1.0f / t[3]) : 0.0f;
-            t[0] *= q;
-            t[1] *= q;
-            t[2] *= q;
+            for (int r = 0; r < 4; ++r)
+            {
+                t[r] = vuApplyColumn(m, v, r);
+            }
+            const float q = !ps2_fzero(t[3]) ? ps2_fdiv(1.0f, t[3]) : 0.0f;
+            t[0] = ps2_fmul(t[0], q);
+            t[1] = ps2_fmul(t[1], q);
+            t[2] = ps2_fmul(t[2], q);
             out[0] = static_cast<int32_t>(t[0] * 16.0f);
             out[1] = static_cast<int32_t>(t[1] * 16.0f);
             out[2] = fullFtoi4 ? static_cast<int32_t>(t[2] * 16.0f) : static_cast<int32_t>(t[2]);
@@ -208,7 +226,7 @@ namespace ps2_stubs
         {
             for (int i = 0; i < 4; ++i)
             {
-                out[i] = lhs[i] + rhs[i];
+                out[i] = ps2_fadd(lhs[i], rhs[i]);
             }
             (void)writeVuVec4f(rdram, dstAddr, out);
         }
@@ -227,10 +245,10 @@ namespace ps2_stubs
         {
             // Match libvux VuxApplyMatrix math while honoring the imported EE ABI:
             // a0=out, a1=matrix, a2=vector.
-            out[0] = (matrix[0] * src[0]) + (matrix[4] * src[1]) + (matrix[8] * src[2]) + (matrix[12] * src[3]);
-            out[1] = (matrix[1] * src[0]) + (matrix[5] * src[1]) + (matrix[9] * src[2]) + (matrix[13] * src[3]);
-            out[2] = (matrix[2] * src[0]) + (matrix[6] * src[1]) + (matrix[10] * src[2]) + (matrix[14] * src[3]);
-            out[3] = (matrix[3] * src[0]) + (matrix[7] * src[1]) + (matrix[11] * src[2]) + (matrix[15] * src[3]);
+            for (int r = 0; r < 4; ++r)
+            {
+                out[r] = vuApplyColumn(matrix, src, r);
+            }
             (void)writeVuVec4f(rdram, dstAddr, out);
         }
         setReturnS32(ctx, 0);
@@ -325,13 +343,16 @@ namespace ps2_stubs
                 float v[4]{};
                 if (!readVuVec4f(rdram, vAddr, v))
                     break;
-                const float tx = (m[0] * v[0]) + (m[4] * v[1]) + (m[8] * v[2]) + (m[12] * v[3]);
-                const float ty = (m[1] * v[0]) + (m[5] * v[1]) + (m[9] * v[2]) + (m[13] * v[3]);
-                const float tw = (m[3] * v[0]) + (m[7] * v[1]) + (m[11] * v[2]) + (m[15] * v[3]);
+                const float tx = vuApplyColumn(m, v, 0);
+                const float ty = vuApplyColumn(m, v, 1);
+                const float tw = vuApplyColumn(m, v, 3);
                 // x/y bounds scale with w; w itself is checked against the raw lo.w/hi.w (near/far).
-                const uint32_t flags = vuStickyFlags(tx - (lo[0] * tw)) | vuStickyFlags(ty - (lo[1] * tw)) |
-                                       vuStickyFlags(tw - lo[3]) | vuStickyFlags((hi[0] * tw) - tx) |
-                                       vuStickyFlags((hi[1] * tw) - ty) | vuStickyFlags(hi[3] - tw);
+                const uint32_t flags = vuStickyFlags(ps2_fsub(tx, ps2_fmul(lo[0], tw))) |
+                                       vuStickyFlags(ps2_fsub(ty, ps2_fmul(lo[1], tw))) |
+                                       vuStickyFlags(ps2_fsub(tw, lo[3])) |
+                                       vuStickyFlags(ps2_fsub(ps2_fmul(hi[0], tw), tx)) |
+                                       vuStickyFlags(ps2_fsub(ps2_fmul(hi[1], tw), ty)) |
+                                       vuStickyFlags(ps2_fsub(hi[3], tw));
                 if (flags == 0u)
                 {
                     result = 0;
@@ -424,10 +445,10 @@ namespace ps2_stubs
         float src[4]{}, out[4]{};
         if (readVuVec4f(rdram, srcAddr, src))
         {
-            const float q = (divisor != 0.0f) ? (1.0f / divisor) : 0.0f;
+            const float q = !ps2_fzero(divisor) ? ps2_fdiv(1.0f, divisor) : 0.0f;
             for (int i = 0; i < 4; ++i)
             {
-                out[i] = src[i] * q;
+                out[i] = ps2_fmul(src[i], q);
             }
             (void)writeVuVec4f(rdram, dstAddr, out);
         }
@@ -442,10 +463,10 @@ namespace ps2_stubs
         float src[4]{}, out[4]{};
         if (readVuVec4f(rdram, srcAddr, src))
         {
-            const float q = (divisor != 0.0f) ? (1.0f / divisor) : 0.0f;
-            out[0] = src[0] * q;
-            out[1] = src[1] * q;
-            out[2] = src[2] * q;
+            const float q = !ps2_fzero(divisor) ? ps2_fdiv(1.0f, divisor) : 0.0f;
+            out[0] = ps2_fmul(src[0], q);
+            out[1] = ps2_fmul(src[1], q);
+            out[2] = ps2_fmul(src[2], q);
             out[3] = src[3];
             (void)writeVuVec4f(rdram, dstAddr, out);
         }
@@ -565,7 +586,7 @@ namespace ps2_stubs
         if (readVuVec4f(rdram, lhsAddr, lhs) && readVuVec4f(rdram, rhsAddr, rhs))
         {
             // libvu0 multiplies .xyz only, so w never contributes.
-            dot = (lhs[0] * rhs[0]) + (lhs[1] * rhs[1]) + (lhs[2] * rhs[2]);
+            dot = ps2_fadd(ps2_fadd(ps2_fmul(lhs[0], rhs[0]), ps2_fmul(lhs[1], rhs[1])), ps2_fmul(lhs[2], rhs[2]));
         }
 
         if (ctx)
@@ -586,10 +607,10 @@ namespace ps2_stubs
         float a[4]{}, b[4]{}, out[4]{};
         if (readVuVec4f(rdram, aAddr, a) && readVuVec4f(rdram, bAddr, b))
         {
-            const float invT = 1.0f - t;
+            const float invT = ps2_fsub(1.0f, t);
             for (int i = 0; i < 4; ++i)
             {
-                out[i] = (a[i] * t) + (b[i] * invT);
+                out[i] = ps2_fadd(ps2_fmul(a[i], t), ps2_fmul(b[i], invT));
             }
             (void)writeVuVec4f(rdram, dstAddr, out);
         }
@@ -605,10 +626,10 @@ namespace ps2_stubs
         float a[4]{}, b[4]{}, out[4]{};
         if (readVuVec4f(rdram, aAddr, a) && readVuVec4f(rdram, bAddr, b))
         {
-            const float invT = 1.0f - t;
-            out[0] = (a[0] * t) + (b[0] * invT);
-            out[1] = (a[1] * t) + (b[1] * invT);
-            out[2] = (a[2] * t) + (b[2] * invT);
+            const float invT = ps2_fsub(1.0f, t);
+            out[0] = ps2_fadd(ps2_fmul(a[0], t), ps2_fmul(b[0], invT));
+            out[1] = ps2_fadd(ps2_fmul(a[1], t), ps2_fmul(b[1], invT));
+            out[2] = ps2_fadd(ps2_fmul(a[2], t), ps2_fmul(b[2], invT));
             out[3] = a[3];
             (void)writeVuVec4f(rdram, dstAddr, out);
         }
@@ -730,7 +751,7 @@ namespace ps2_stubs
         {
             for (int i = 0; i < 4; ++i)
             {
-                out[i] = lhs[i] * rhs[i];
+                out[i] = ps2_fmul(lhs[i], rhs[i]);
             }
             (void)writeVuVec4f(rdram, dstAddr, out);
         }
@@ -810,9 +831,9 @@ namespace ps2_stubs
         float lhs[4]{}, rhs[4]{}, out[4]{};
         if (readVuVec4f(rdram, lhsAddr, lhs) && readVuVec4f(rdram, rhsAddr, rhs))
         {
-            out[0] = (lhs[1] * rhs[2]) - (lhs[2] * rhs[1]);
-            out[1] = (lhs[2] * rhs[0]) - (lhs[0] * rhs[2]);
-            out[2] = (lhs[0] * rhs[1]) - (lhs[1] * rhs[0]);
+            out[0] = ps2_fsub(ps2_fmul(lhs[1], rhs[2]), ps2_fmul(lhs[2], rhs[1]));
+            out[1] = ps2_fsub(ps2_fmul(lhs[2], rhs[0]), ps2_fmul(lhs[0], rhs[2]));
+            out[2] = ps2_fsub(ps2_fmul(lhs[0], rhs[1]), ps2_fmul(lhs[1], rhs[0]));
             out[3] = 0.0f;
             (void)writeVuVec4f(rdram, dstAddr, out);
         }
@@ -954,7 +975,7 @@ namespace ps2_stubs
         {
             for (int i = 0; i < 4; ++i)
             {
-                out[i] = src[i] * scale;
+                out[i] = ps2_fmul(src[i], scale);
             }
             (void)writeVuVec4f(rdram, dstAddr, out);
         }
@@ -969,9 +990,9 @@ namespace ps2_stubs
         float src[4]{}, out[4]{};
         if (readVuVec4f(rdram, srcAddr, src))
         {
-            out[0] = src[0] * scale;
-            out[1] = src[1] * scale;
-            out[2] = src[2] * scale;
+            out[0] = ps2_fmul(src[0], scale);
+            out[1] = ps2_fmul(src[1], scale);
+            out[2] = ps2_fmul(src[2], scale);
             out[3] = src[3];
             (void)writeVuVec4f(rdram, dstAddr, out);
         }
@@ -988,7 +1009,7 @@ namespace ps2_stubs
         {
             for (int i = 0; i < 4; ++i)
             {
-                out[i] = lhs[i] - rhs[i];
+                out[i] = ps2_fsub(lhs[i], rhs[i]);
             }
             (void)writeVuVec4f(rdram, dstAddr, out);
         }
@@ -1005,9 +1026,9 @@ namespace ps2_stubs
         {
             float out[16]{};
             std::memcpy(out, src, sizeof(out));
-            out[12] = src[12] + v[0];
-            out[13] = src[13] + v[1];
-            out[14] = src[14] + v[2];
+            out[12] = ps2_fadd(src[12], v[0]);
+            out[13] = ps2_fadd(src[13], v[1]);
+            out[14] = ps2_fadd(src[14], v[2]);
             (void)writeVuMatrix4f(rdram, dstAddr, out);
         }
         setReturnS32(ctx, 0);
