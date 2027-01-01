@@ -75,6 +75,34 @@ namespace
         m[10] = 1.0f;
         m[15] = 1.0f;
     }
+
+    uint32_t bitsOf(float f)
+    {
+        uint32_t b = 0u;
+        std::memcpy(&b, &f, sizeof(b));
+        return b;
+    }
+
+    void writeVec4Raw(VuEnv &env, uint32_t addr, uint32_t x, uint32_t y, uint32_t z, uint32_t w)
+    {
+        const uint32_t v[4] = {x, y, z, w};
+        std::memcpy(getMemPtr(env.rdram.data(), addr), v, sizeof(v));
+    }
+
+    void readVec4Raw(VuEnv &env, uint32_t addr, uint32_t (&out)[4])
+    {
+        std::memcpy(out, getConstMemPtr(env.rdram.data(), addr), sizeof(out));
+    }
+
+    void writeMat4Raw(VuEnv &env, uint32_t addr, const uint32_t (&m)[16])
+    {
+        std::memcpy(getMemPtr(env.rdram.data(), addr), m, sizeof(m));
+    }
+
+    void readMat4Raw(VuEnv &env, uint32_t addr, uint32_t (&out)[16])
+    {
+        std::memcpy(out, getConstMemPtr(env.rdram.data(), addr), sizeof(out));
+    }
 }
 
 void register_ps2_vu_tests()
@@ -1154,6 +1182,288 @@ void register_ps2_vu_tests()
             float out[16]{};
             readMat4(env, kDst, out);
             t.IsTrue(nearlyEqual(out[0], 0.0f), "DropShadowMatrix point mode should subtract d before scaling by k");
+        });
+
+        tc.Run("ApplyMatrix_exponent255_stale_w_does_not_spread_nan", [](TestCase &t)
+        {
+            // Issue #486 / ICO _ApplyRyGV pattern: stale w = 0xFFFFFFFF (-Fmax on VU0, NaN on host)
+            // multiplied by zero translation entries must not poison x/y/z.
+            VuEnv env;
+            const uint32_t mat[16] = {
+                0x3F800000u, 0x00000000u, 0x00000000u, 0x00000000u,
+                0x00000000u, 0x3F800000u, 0x00000000u, 0x00000000u,
+                0x00000000u, 0x00000000u, 0x3F800000u, 0x00000000u,
+                0x00000000u, 0x00000000u, 0x00000000u, 0x3F800000u,
+            };
+            writeMat4Raw(env, kA, mat);
+            writeVec4Raw(env, kB, 0x00000000u, 0x00000000u, 0x80000000u, 0xFFFFFFFFu);
+            SET_GPR_U32(&env.ctx, 4, kDst);
+            SET_GPR_U32(&env.ctx, 5, kA);
+            SET_GPR_U32(&env.ctx, 6, kB);
+            ps2_stubs::sceVu0ApplyMatrix(env.rdram.data(), &env.ctx, &env.runtime);
+            uint32_t out[4]{};
+            readVec4Raw(env, kDst, out);
+            t.Equals(out[0], 0x00000000u, "x must stay 0 when stale w=0xFFFFFFFF is multiplied by 0");
+            t.Equals(out[1], 0x00000000u, "y must stay 0 when stale w=0xFFFFFFFF is multiplied by 0");
+            t.Equals(out[2], 0x00000000u, "z must stay 0 when stale w=0xFFFFFFFF is multiplied by 0");
+            t.Equals(out[3], 0xFFFFFFFFu, "w should preserve 0xFFFFFFFF when multiplied by 1.0f");
+
+            // Non-zero 90-degree Z rotation with stale w = 0xFFFFFFFF: ensures rotated xyz are computed
+            // accurately (not zeroed) while w stays 0xFFFFFFFF.
+            const uint32_t rotZ90[16] = {
+                0x00000000u, 0x3F800000u, 0x00000000u, 0x00000000u, // row0 = (0, 1, 0, 0)
+                0xBF800000u, 0x00000000u, 0x00000000u, 0x00000000u, // row1 = (-1, 0, 0, 0)
+                0x00000000u, 0x00000000u, 0x3F800000u, 0x00000000u, // row2 = (0, 0, 1, 0)
+                0x00000000u, 0x00000000u, 0x00000000u, 0x3F800000u, // row3 = (0, 0, 0, 1)
+            };
+            writeMat4Raw(env, kA, rotZ90);
+            writeVec4Raw(env, kB, 0x3F800000u, 0x40000000u, 0x40400000u, 0xFFFFFFFFu); // (1, 2, 3, -Fmax)
+            SET_GPR_U32(&env.ctx, 4, kDst);
+            SET_GPR_U32(&env.ctx, 5, kA);
+            SET_GPR_U32(&env.ctx, 6, kB);
+            ps2_stubs::sceVu0ApplyMatrix(env.rdram.data(), &env.ctx, &env.runtime);
+            readVec4Raw(env, kDst, out);
+            t.Equals(out[0], 0xC0000000u, "rotated x should be -2.0f without NaN poisoning from stale w");
+            t.Equals(out[1], 0x3F800000u, "rotated y should be 1.0f without NaN poisoning from stale w");
+            t.Equals(out[2], 0x40400000u, "rotated z should be 3.0f without NaN poisoning from stale w");
+            t.Equals(out[3], 0xFFFFFFFFu, "w should remain 0xFFFFFFFF after 90-deg Z rotation");
+        });
+
+        tc.Run("ApplyMatrix_exponent255_finite_operand_preserves_other_lanes", [](TestCase &t)
+        {
+            // Issue #486 / ICO GetRootPosition pattern: 0x7FFFFFFF in z must not poison y/z/w.
+            VuEnv env;
+            const uint32_t mat[16] = {
+                0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+                0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+                0x3F800000u, 0x00000000u, 0x00000000u, 0x00000000u,
+                0x44D44000u, 0xC487C000u, 0xC41EC000u, 0x3F800000u,
+            };
+            writeMat4Raw(env, kA, mat);
+            writeVec4Raw(env, kB, 0x00000000u, 0x00000000u, 0x7FFFFFFFu, 0x3F800000u);
+            SET_GPR_U32(&env.ctx, 4, kDst);
+            SET_GPR_U32(&env.ctx, 5, kA);
+            SET_GPR_U32(&env.ctx, 6, kB);
+            ps2_stubs::sceVu0ApplyMatrix(env.rdram.data(), &env.ctx, &env.runtime);
+            uint32_t out[4]{};
+            readVec4Raw(env, kDst, out);
+            t.Equals(out[0], 0x7FFFFFFFu, "x should stay +Fmax");
+            t.Equals(out[1], 0xC487C000u, "y should preserve row3.y without NaN poisoning");
+            t.Equals(out[2], 0xC41EC000u, "z should preserve row3.z without NaN poisoning");
+            t.Equals(out[3], 0x3F800000u, "w should preserve row3.w without NaN poisoning");
+        });
+
+        tc.Run("ApplyMatrix_overflow_saturates_to_ps2_fmax", [](TestCase &t)
+        {
+            VuEnv env;
+            const uint32_t mat[16] = {
+                0x40000000u, 0x00000000u, 0x00000000u, 0x00000000u, // 2.0f
+                0x00000000u, 0x40000000u, 0x00000000u, 0x00000000u, // 2.0f
+                0x00000000u, 0x00000000u, 0x3F000000u, 0x00000000u, // 0.5f
+                0x00000000u, 0x00000000u, 0x00000000u, 0x3F800000u, // 1.0f
+            };
+            writeMat4Raw(env, kA, mat);
+            writeVec4Raw(env, kB, 0x7FFFFFFFu, 0xFFFFFFFFu, 0x7F800000u, 0x3F800000u);
+            SET_GPR_U32(&env.ctx, 4, kDst);
+            SET_GPR_U32(&env.ctx, 5, kA);
+            SET_GPR_U32(&env.ctx, 6, kB);
+            ps2_stubs::sceVu0ApplyMatrix(env.rdram.data(), &env.ctx, &env.runtime);
+            uint32_t out[4]{};
+            readVec4Raw(env, kDst, out);
+            t.Equals(out[0], 0x7FFFFFFFu, "+Fmax * 2 should saturate to +Fmax (0x7FFFFFFF)");
+            t.Equals(out[1], 0xFFFFFFFFu, "-Fmax * 2 should saturate to -Fmax (0xFFFFFFFF)");
+            t.Equals(out[2], 0x7F000000u, "2^128 * 0.5 should yield 2^127 (0x7F000000)");
+            t.Equals(out[3], 0x3F800000u, "1.0 * 1.0 should stay 1.0f");
+        });
+
+        tc.Run("Vector_and_matrix_ops_use_ps2_float_semantics", [](TestCase &t)
+        {
+            VuEnv env;
+            writeVec4Raw(env, kA, 0x7FFFFFFFu, 0xFFFFFFFFu, 0x7F800000u, 0x3F800000u);
+            writeVec4Raw(env, kB, 0x7FFFFFFFu, 0xFFFFFFFFu, 0x00000000u, 0x00000000u);
+
+            // AddVector: +Fmax + +Fmax -> +Fmax, -Fmax + -Fmax -> -Fmax, 2^128 + 0 -> 2^128
+            SET_GPR_U32(&env.ctx, 4, kDst);
+            SET_GPR_U32(&env.ctx, 5, kA);
+            SET_GPR_U32(&env.ctx, 6, kB);
+            ps2_stubs::sceVu0AddVector(env.rdram.data(), &env.ctx, &env.runtime);
+            uint32_t out[4]{};
+            readVec4Raw(env, kDst, out);
+            t.Equals(out[0], 0x7FFFFFFFu, "AddVector +Fmax + +Fmax should saturate to +Fmax");
+            t.Equals(out[1], 0xFFFFFFFFu, "AddVector -Fmax + -Fmax should saturate to -Fmax");
+            t.Equals(out[2], 0x7F800000u, "AddVector 2^128 + 0 should stay 2^128");
+
+            // SubVector: 0x7FC00000 (1.5 * 2^128) - 0x7F800000 (2^128) -> 0x7F000000 (2^127)
+            writeVec4Raw(env, kC, 0x7FC00000u, 0x00000000u, 0x00000000u, 0x00000000u);
+            writeVec4Raw(env, kD, 0x7F800000u, 0x00000000u, 0x00000000u, 0x00000000u);
+            SET_GPR_U32(&env.ctx, 4, kDst);
+            SET_GPR_U32(&env.ctx, 5, kC);
+            SET_GPR_U32(&env.ctx, 6, kD);
+            ps2_stubs::sceVu0SubVector(env.rdram.data(), &env.ctx, &env.runtime);
+            readVec4Raw(env, kDst, out);
+            t.Equals(out[0], 0x7F000000u, "SubVector 1.5*2^128 - 2^128 should yield 2^127");
+
+            // MulVector: 2^128 * 0 -> 0, 0xFFFFFFFF * 0 -> 0 (signed zero masked to magnitude 0)
+            writeVec4Raw(env, kC, 0x7F800000u, 0xFFFFFFFFu, 0x7F000000u, 0x3F800000u);
+            writeVec4Raw(env, kD, 0x00000000u, 0x00000000u, 0x40000000u, 0x3F800000u);
+            SET_GPR_U32(&env.ctx, 4, kDst);
+            SET_GPR_U32(&env.ctx, 5, kC);
+            SET_GPR_U32(&env.ctx, 6, kD);
+            ps2_stubs::sceVu0MulVector(env.rdram.data(), &env.ctx, &env.runtime);
+            readVec4Raw(env, kDst, out);
+            t.Equals(out[0] & 0x7FFFFFFFu, 0u, "MulVector 2^128 * 0 should be zero, not NaN");
+            t.Equals(out[1] & 0x7FFFFFFFu, 0u, "MulVector -Fmax * 0 should be zero, not NaN");
+            t.Equals(out[2], 0x7F800000u, "MulVector 2^127 * 2 should be 2^128");
+
+            // ScaleVector: 0.0f * 0xFFFFFFFF -> 0, not NaN
+            env.ctx.f[12] = 0.0f;
+            SET_GPR_U32(&env.ctx, 4, kDst);
+            SET_GPR_U32(&env.ctx, 5, kA);
+            ps2_stubs::sceVu0ScaleVector(env.rdram.data(), &env.ctx, &env.runtime);
+            readVec4Raw(env, kDst, out);
+            t.Equals(out[0] & 0x7FFFFFFFu, 0u, "ScaleVector +Fmax * 0 should be zero");
+            t.Equals(out[1] & 0x7FFFFFFFu, 0u, "ScaleVector -Fmax * 0 should be zero");
+            t.Equals(out[2] & 0x7FFFFFFFu, 0u, "ScaleVector 2^128 * 0 should be zero");
+
+            // InnerProduct: (0, 0, 0xFFFFFFFF) . (0, 0, 0) -> 0, not NaN
+            writeVec4Raw(env, kC, 0x00000000u, 0x00000000u, 0xFFFFFFFFu, 0x3F800000u);
+            writeVec4Raw(env, kD, 0x00000000u, 0x00000000u, 0x00000000u, 0x3F800000u);
+            SET_GPR_U32(&env.ctx, 4, kC);
+            SET_GPR_U32(&env.ctx, 5, kD);
+            ps2_stubs::sceVu0InnerProduct(env.rdram.data(), &env.ctx, &env.runtime);
+            t.Equals(bitsOf(env.ctx.f[0]) & 0x7FFFFFFFu, 0u, "InnerProduct -Fmax * 0 should be zero, not NaN");
+
+            // MulMatrix: exponent-255 entry multiplied by 0 stays 0 without poisoning row
+            uint32_t m0[16]{};
+            uint32_t m1[16]{};
+            m0[0] = m0[5] = m0[10] = m0[15] = 0x3F800000u;
+            m1[0] = m1[5] = m1[10] = m1[15] = 0x3F800000u;
+            m1[15] = 0xFFFFFFFFu;
+            writeMat4Raw(env, kA, m0);
+            writeMat4Raw(env, kB, m1);
+            SET_GPR_U32(&env.ctx, 4, kDst);
+            SET_GPR_U32(&env.ctx, 5, kA);
+            SET_GPR_U32(&env.ctx, 6, kB);
+            ps2_stubs::sceVu0MulMatrix(env.rdram.data(), &env.ctx, &env.runtime);
+            uint32_t mOut[16]{};
+            readMat4Raw(env, kDst, mOut);
+            t.Equals(mOut[12] & 0x7FFFFFFFu, 0u, "MulMatrix row3.x should stay zero");
+            t.Equals(mOut[13] & 0x7FFFFFFFu, 0u, "MulMatrix row3.y should stay zero");
+            t.Equals(mOut[14] & 0x7FFFFFFFu, 0u, "MulMatrix row3.z should stay zero");
+            t.Equals(mOut[15], 0xFFFFFFFFu, "MulMatrix row3.w should preserve 0xFFFFFFFF");
+
+            // ScaleVectorXYZ: zero scale on exponent-255 values zeroes xyz and preserves w.
+            writeVec4Raw(env, kC, 0x7FFFFFFFu, 0xFFFFFFFFu, 0x7F800000u, 0x40800000u);
+            env.ctx.f[12] = 0.0f;
+            SET_GPR_U32(&env.ctx, 4, kDst);
+            SET_GPR_U32(&env.ctx, 5, kC);
+            ps2_stubs::sceVu0ScaleVectorXYZ(env.rdram.data(), &env.ctx, &env.runtime);
+            readVec4Raw(env, kDst, out);
+            t.Equals(out[0] & 0x7FFFFFFFu, 0u, "ScaleVectorXYZ +Fmax * 0 should be zero");
+            t.Equals(out[1] & 0x7FFFFFFFu, 0u, "ScaleVectorXYZ -Fmax * 0 should be zero");
+            t.Equals(out[2] & 0x7FFFFFFFu, 0u, "ScaleVectorXYZ 2^128 * 0 should be zero");
+            t.Equals(out[3], 0x40800000u, "ScaleVectorXYZ should pass w through unchanged");
+
+            // DivVector: 2^128 / 2.0f -> 2^127; 2^128 / 2^128 flushes reciprocal 2^-128 -> 0;
+            // exponent-0 denormal divisor takes the zero-divisor guard -> 0.
+            writeVec4Raw(env, kC, 0x7F800000u, 0x00000000u, 0x00000000u, 0x00000000u);
+            {
+                env.ctx.f[12] = 2.0f;
+                SET_GPR_U32(&env.ctx, 4, kDst);
+                SET_GPR_U32(&env.ctx, 5, kC);
+                ps2_stubs::sceVu0DivVector(env.rdram.data(), &env.ctx, &env.runtime);
+                readVec4Raw(env, kDst, out);
+                t.Equals(out[0], 0x7F000000u, "DivVector 2^128 / 2.0f should be 2^127");
+
+                const uint32_t twoPow128Bits = 0x7F800000u;
+                std::memcpy(&env.ctx.f[12], &twoPow128Bits, sizeof(twoPow128Bits));
+                ps2_stubs::sceVu0DivVector(env.rdram.data(), &env.ctx, &env.runtime);
+                readVec4Raw(env, kDst, out);
+                t.Equals(out[0], 0x00000000u, "DivVector 2^128 / 2^128 should flush reciprocal 2^-128 to 0");
+
+                const uint32_t denormBits = 0x00000001u;
+                std::memcpy(&env.ctx.f[12], &denormBits, sizeof(denormBits));
+                ps2_stubs::sceVu0DivVector(env.rdram.data(), &env.ctx, &env.runtime);
+                readVec4Raw(env, kDst, out);
+                t.Equals(out[0], 0x00000000u, "DivVector with exponent-0 denormal divisor should return 0");
+            }
+
+            // OuterProduct: (0, -Fmax, 0) x (0, 0, 0) stays finite zero.
+            writeVec4Raw(env, kC, 0x00000000u, 0xFFFFFFFFu, 0x00000000u, 0x00000000u);
+            writeVec4Raw(env, kD, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u);
+            SET_GPR_U32(&env.ctx, 4, kDst);
+            SET_GPR_U32(&env.ctx, 5, kC);
+            SET_GPR_U32(&env.ctx, 6, kD);
+            ps2_stubs::sceVu0OuterProduct(env.rdram.data(), &env.ctx, &env.runtime);
+            readVec4Raw(env, kDst, out);
+            t.Equals((out[0] | out[1] | out[2] | out[3]) & 0x7FFFFFFFu, 0u,
+                     "OuterProduct with -Fmax * 0 should produce finite zeros");
+
+            // InterVector: a = -Fmax, b = 2.0f, t = 0.0f -> 2.0f (not NaN).
+            writeVec4Raw(env, kC, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+            writeVec4Raw(env, kD, 0x40000000u, 0x40000000u, 0x40000000u, 0x40000000u);
+            env.ctx.f[12] = 0.0f;
+            SET_GPR_U32(&env.ctx, 4, kDst);
+            SET_GPR_U32(&env.ctx, 5, kC);
+            SET_GPR_U32(&env.ctx, 6, kD);
+            ps2_stubs::sceVu0InterVector(env.rdram.data(), &env.ctx, &env.runtime);
+            readVec4Raw(env, kDst, out);
+            t.Equals(out[0], 0x40000000u, "InterVector at t=0 should return b even when a is -Fmax");
+
+            // TransMatrix: +Fmax + +Fmax saturates to +Fmax.
+            uint32_t transMat[16]{};
+            transMat[0] = transMat[5] = transMat[10] = transMat[15] = 0x3F800000u;
+            transMat[12] = 0x7FFFFFFFu;
+            writeMat4Raw(env, kA, transMat);
+            writeVec4Raw(env, kB, 0x7FFFFFFFu, 0x00000000u, 0x00000000u, 0x00000000u);
+            SET_GPR_U32(&env.ctx, 4, kDst);
+            SET_GPR_U32(&env.ctx, 5, kA);
+            SET_GPR_U32(&env.ctx, 6, kB);
+            ps2_stubs::sceVu0TransMatrix(env.rdram.data(), &env.ctx, &env.runtime);
+            readMat4Raw(env, kDst, mOut);
+            t.Equals(mOut[12], 0x7FFFFFFFu, "TransMatrix +Fmax + +Fmax should saturate to +Fmax");
+
+            // InversMatrix: tx = -Fmax dotted with zero rotation row stays finite zero.
+            uint32_t invIn[16]{};
+            invIn[12] = 0xFFFFFFFFu;
+            invIn[15] = 0x3F800000u;
+            writeMat4Raw(env, kA, invIn);
+            SET_GPR_U32(&env.ctx, 4, kDst);
+            SET_GPR_U32(&env.ctx, 5, kA);
+            ps2_stubs::sceVu0InversMatrix(env.rdram.data(), &env.ctx, &env.runtime);
+            readMat4Raw(env, kDst, mOut);
+            t.Equals(mOut[12] & 0x7FFFFFFFu, 0u, "InversMatrix -Fmax * 0 should stay finite zero");
+
+            // RotTransPers: z = -Fmax with zero row 2 does not poison x/y/w.
+            uint32_t rtpMat[16]{};
+            rtpMat[0] = 0x3F800000u;
+            rtpMat[5] = 0x3F800000u;
+            rtpMat[15] = 0x3F800000u;
+            writeMat4Raw(env, kA, rtpMat);
+            writeVec4Raw(env, kB, 0x41800000u, 0x42000000u, 0xFFFFFFFFu, 0x3F800000u); // (16, 32, -Fmax, 1)
+            SET_GPR_U32(&env.ctx, 4, kDst);
+            SET_GPR_U32(&env.ctx, 5, kA);
+            SET_GPR_U32(&env.ctx, 6, kB);
+            SET_GPR_U32(&env.ctx, 7, 0u);
+            ps2_stubs::sceVu0RotTransPers(env.rdram.data(), &env.ctx, &env.runtime);
+            int32_t rtpOut[4]{};
+            readVec4i(env, kDst, rtpOut);
+            t.IsTrue(rtpOut[0] == 256 && rtpOut[1] == 512 && rtpOut[2] == 0 && rtpOut[3] == 16,
+                     "RotTransPers with z=-Fmax and zero row 2 should yield (256, 512, 0, 16)");
+
+            // ClipAll: vertex (0, 0, -Fmax, 1) with zero row 2 stays inside [-1,1]x[-1,1], w in [0,10].
+            writeVec4(env, kA, -1.0f, -1.0f, 0.0f, 0.0f);
+            writeVec4(env, kB, 1.0f, 1.0f, 0.0f, 10.0f);
+            writeMat4Raw(env, kC, rtpMat);
+            writeVec4Raw(env, kArr, 0x00000000u, 0x00000000u, 0xFFFFFFFFu, 0x3F800000u);
+            SET_GPR_U32(&env.ctx, 4, kA);
+            SET_GPR_U32(&env.ctx, 5, kB);
+            SET_GPR_U32(&env.ctx, 6, kC);
+            SET_GPR_U32(&env.ctx, 7, kArr);
+            SET_GPR_U32(&env.ctx, 8, 1u);
+            ps2_stubs::sceVu0ClipAll(env.rdram.data(), &env.ctx, &env.runtime);
+            t.Equals(static_cast<int32_t>(getRegU32(&env.ctx, 2)), 0,
+                     "ClipAll must treat z=-Fmax * 0 as zero rather than NaN");
         });
     });
 }
